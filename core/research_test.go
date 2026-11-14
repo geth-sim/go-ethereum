@@ -539,9 +539,10 @@ func TestResearchLegacyCodec(t *testing.T) {
 
 func TestResearchAuthentication(t *testing.T) {
 	genesis, blocks, contract := replayFixture(t)
-	for _, backend := range []string{"ristretto255", "p256", "keccak", "gls254"} {
-		t.Run(backend, func(t *testing.T) {
-			var expected common.Hash
+	expectedByBackend := make(map[string]common.Hash)
+	for _, variant := range []string{"ristretto255", "p256", "keccak", "gls254", "gls254-batch", "gls254-reuse", "gls254-both"} {
+		backend := strings.Split(variant, "-")[0]
+		t.Run(variant, func(t *testing.T) {
 			for _, scheme := range researchKeySchemes {
 				if scheme == "H" {
 					continue // canonical Keccak control, without experimental auth
@@ -554,9 +555,11 @@ func TestResearchAuthentication(t *testing.T) {
 						cfg := replayChainConfig(scheme)
 						cfg.Replay.Authentication = backend
 						cfg.Replay.AuthMode = mode
+						cfg.Replay.GLSBatch = variant == "gls254-batch" || variant == "gls254-both"
+						cfg.Replay.GLSNodeReuse = variant == "gls254-reuse" || variant == "gls254-both"
 						cfg.Replay.AuthWorkers = 16
 						cfg.Replay.AuthCacheMode = "unified"
-						if mode == "incremental" || backend == "keccak" {
+						if variant == backend && (mode == "incremental" || backend == "keccak") {
 							cfg.Replay.AuthCacheMiB = 4
 						}
 						if _, err := trie.AuthenticationConfig(cfg.Replay); err != nil {
@@ -595,8 +598,10 @@ func TestResearchAuthentication(t *testing.T) {
 						if err != nil || record.AuthenticationRoot == nil {
 							t.Fatalf("auth root: %v", err)
 						}
+						expected := expectedByBackend[backend]
 						if expected == (common.Hash{}) {
 							expected = *record.AuthenticationRoot
+							expectedByBackend[backend] = expected
 						} else if expected != *record.AuthenticationRoot {
 							t.Fatal("scheme/policy changed authentication root")
 						}
@@ -1184,16 +1189,21 @@ func TestResearchPBSS(t *testing.T) {
 // Check the modern in-place/parallel batch adapter against the independent CoW
 // reference, including repeated updates, deletions, copies and persisted reloads.
 func TestResearchAuthenticationBatch(t *testing.T) {
-	for name, suite := range map[string]string{"ristretto255": incauth.Ristretto255, "gls254": incauth.GLS254, "keccak": incauth.Keccak} {
+	for name, suite := range map[string]string{"ristretto255": incauth.Ristretto255, "gls254": incauth.GLS254, "gls254-batch": incauth.GLS254, "gls254-reuse": incauth.GLS254, "gls254-both": incauth.GLS254, "keccak": incauth.Keccak} {
 		t.Run(name, func(t *testing.T) {
 			cfg := replayChainConfig("Outward").Replay
-			cfg.Authentication, cfg.AuthMode = name, "incremental"
+			cfg.Authentication, cfg.AuthMode = strings.Split(name, "-")[0], "incremental"
 			if name == "keccak" {
 				cfg.AuthMode = "full"
 			}
 			cfg.AuthWorkers, cfg.AuthCacheMiB, cfg.AuthCacheMode = 16, 4, "unified"
+			if strings.HasPrefix(name, "gls254-") {
+				cfg.AuthCacheMiB = 0
+				cfg.GLSBatch = name == "gls254-batch" || name == "gls254-both"
+				cfg.GLSNodeReuse = name == "gls254-reuse" || name == "gls254-both"
+			}
 			if _, err := trie.AuthenticationConfig(cfg); err != nil {
-				if name == "gls254" && strings.Contains(err.Error(), "build") {
+				if cfg.Authentication == "gls254" && strings.Contains(err.Error(), "build") {
 					t.Skip(err)
 				}
 				t.Fatal(err)

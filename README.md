@@ -258,6 +258,10 @@ PBSS uses native pathdb and Keccak references/proofs. Custom encoders use
 myHash-style commitments. `ristretto255`, `p256`, `gls254` use incremental curves.
 `-auth-mode auto` selects full for Keccak and incremental for curves.
 `-auth-workers` accepts 1..16; curve cache modes are unified/accumulator/contribution.
+GLS254 also supports independent, default-off execution options: `-gls-batch`
+batches field inversions (requires `-auth-cache 0`); `-gls-node-reuse` retains a
+checked accumulator and commitment for the lifetime of a decoded branch node.
+Both preserve authentication roots/encoding and are recorded in run metadata.
 Keccak caches child commitments. `trie/authentication.go` integrates native tries
 with `trie/incauth`; its reference trie is for tests. Experimental proofs use
 `AuthenticationProof`/`incauth.Verify`, separately from Ethereum consensus roots.

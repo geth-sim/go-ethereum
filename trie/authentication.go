@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VictoriaMetrics/fastcache"
@@ -21,7 +22,8 @@ import (
 
 // nodeAuth is immutable after publication, including changes and state. Changes
 // contain only first-before-image commitments of touched branch slots, not a
-// permanent array of all child hashes. CoW copies may safely share this object.
+// permanent array of all child hashes. The optional memo is atomically published
+// and immutable; CoW copies may safely share the checked point it contains.
 type nodeAuth struct {
 	suite    byte
 	kind     byte
@@ -31,6 +33,7 @@ type nodeAuth struct {
 	pending  bool
 	deferred bool // disk metadata retained; compute commitment only when used
 	changes  []incauth.Change
+	memo     atomic.Pointer[incauth.PreparedBranch]
 }
 type trieAuth struct {
 	scheme  *incauth.Scheme
@@ -136,6 +139,12 @@ func authenticationRuntime(cfg *common.ReplayConfig) (*authRuntime, error) {
 				return nil, err
 			}
 			r.schemes[k] = r.schemes[k].WithCache(r.cache)
+			if cfg.GLSBatch {
+				r.schemes[k], err = r.schemes[k].WithGLSBatch()
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		return r, nil
 	})
@@ -218,11 +227,12 @@ func nodeAuthentication(n node) *nodeAuth {
 	return nil
 }
 
-// commitment never mutates shared CoW metadata. Ordinary reads trust the local
+// commitment never changes logical CoW metadata; the memo holds derived data.
+// Ordinary reads trust the local
 // DB and need only the value. Before-image capture, parent/root hashing, proofs
 // and audits call here when a commitment is actually needed. Branch updates
-// independently decode/validate the old accumulator through Scheme.Update.
-func (a *nodeAuth) commitment(n node, s *incauth.Scheme) (incauth.Commitment, error) {
+// independently validate the old accumulator, or reuse this checked memo.
+func (a *nodeAuth) commitment(n node, s *incauth.Scheme, reuse bool) (incauth.Commitment, error) {
 	if a.pending {
 		return incauth.Commitment{}, errors.New("unfinished authentication commitment")
 	}
@@ -231,6 +241,18 @@ func (a *nodeAuth) commitment(n node, s *incauth.Scheme) (incauth.Commitment, er
 	}
 	switch n := n.(type) {
 	case *fullNode:
+		if reuse {
+			p := a.memo.Load()
+			if p == nil {
+				var err error
+				p, err = s.PrepareBranch(a.state)
+				if err != nil {
+					return incauth.Commitment{}, err
+				}
+				a.memo.CompareAndSwap(nil, p)
+			}
+			return p.Commitment(), nil
+		}
 		return s.Branch(a.state)
 	case *shortNode:
 		if hasTerm(n.Key) {
@@ -269,14 +291,17 @@ func (t *Trie) authBeforeChild(n *fullNode, slot byte, path []byte) (node, nodeF
 	if a == nil || t.auth.full {
 		return child, flags, nil
 	}
-	copyA := *a
-	copyA.pending = true
-	flags.auth = &copyA
 	for _, ch := range a.changes {
-		if ch.Slot == slot {
+		if ch.Slot == slot && a.pending {
+			// The before-image is already recorded; immutable metadata can be shared.
+			flags.auth = a
 			return child, flags, nil
 		}
 	}
+	copyA := &nodeAuth{suite: a.suite, kind: a.kind, state: a.state, c: a.c,
+		mask: a.mask, pending: true, deferred: a.deferred, changes: a.changes}
+	copyA.memo.Store(a.memo.Load())
+	flags.auth = copyA
 	resolved, err := t.resolve(child, path)
 	if err != nil {
 		return nil, flags, err
@@ -289,7 +314,9 @@ func (t *Trie) authBeforeChild(n *fullNode, slot byte, path []byte) (node, nodeF
 		}
 		old = incauth.Child{Present: true, C: c}
 	}
-	copyA.changes = append(append([]incauth.Change(nil), a.changes...), incauth.Change{Slot: slot, Old: old})
+	copyA.changes = make([]incauth.Change, len(a.changes)+1)
+	copy(copyA.changes, a.changes)
+	copyA.changes[len(a.changes)] = incauth.Change{Slot: slot, Old: old}
 	return resolved, flags, nil
 }
 func (t *Trie) authResolve(n node, path []byte) (node, error) {
@@ -336,7 +363,7 @@ func (h *authHasher) commitment(n node, path []byte) (result incauth.Commitment,
 		if a.suite != h.trie.auth.suite || a.kind != h.trie.auth.scheme.Type() {
 			return incauth.Commitment{}, errors.New("child authentication suite/type mismatch")
 		}
-		return a.commitment(n, h.trie.auth.scheme)
+		return a.commitment(n, h.trie.auth.scheme, h.trie.replay.GLSNodeReuse)
 	}
 	// Embedded nodes carry no envelope and must be reconstructed from their small
 	// inline payload. A referenced external node must always have metadata.
@@ -372,7 +399,7 @@ func (h *authHasher) authenticate(n node, path []byte, audit bool) (node, incaut
 			if a.suite != h.trie.auth.suite || a.kind != h.trie.auth.scheme.Type() {
 				return nil, incauth.Commitment{}, errors.New("node authentication suite/type mismatch")
 			}
-			c, err := a.commitment(n, h.trie.auth.scheme)
+			c, err := a.commitment(n, h.trie.auth.scheme, h.trie.replay.GLSNodeReuse)
 			return n, c, err
 		}
 		if _, ok := n.(hashNode); ok {
@@ -391,7 +418,7 @@ func (h *authHasher) authenticate(n node, path []byte, audit bool) (node, incaut
 	}
 	var priorC incauth.Commitment
 	if audit && prior != nil {
-		priorC, err = prior.commitment(n, h.trie.auth.scheme)
+		priorC, err = prior.commitment(n, h.trie.auth.scheme, h.trie.replay.GLSNodeReuse)
 		if err != nil {
 			return nil, priorC, err
 		}
@@ -470,7 +497,11 @@ func (h *authHasher) authenticate(n node, path []byte, audit bool) (node, incaut
 				}
 			}
 			var mask uint16
-			a.state, a.c, mask, err = s.Update(prior.state, prior.mask, changes)
+			if p := prior.memo.Load(); h.trie.replay.GLSNodeReuse && p != nil {
+				a.state, a.c, mask, err = s.UpdatePrepared(p, prior.mask, changes)
+			} else {
+				a.state, a.c, mask, err = s.Update(prior.state, prior.mask, changes)
+			}
 			if err == nil && mask != a.mask {
 				err = errors.New("branch delta mask mismatch")
 			}
@@ -679,7 +710,7 @@ func (t *Trie) AuthenticationRoot() common.Hash {
 		return t.authRoot
 	}
 	if a := nodeAuthentication(t.root); a != nil && !a.pending {
-		c, err := a.commitment(t.root, t.auth.scheme)
+		c, err := a.commitment(t.root, t.auth.scheme, t.replay.GLSNodeReuse)
 		if err != nil {
 			panic(err)
 		}

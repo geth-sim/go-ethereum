@@ -9,10 +9,12 @@ package incauth
 int incauth_gls_decode(unsigned char*, const unsigned char*);
 int incauth_gls_map(unsigned char*, const unsigned char*, size_t);
 int incauth_gls_apply(unsigned char*, unsigned char*, const unsigned char*, const unsigned char*, size_t);
+int incauth_gls_apply_batch(unsigned char*, const unsigned char*, const unsigned char*, const unsigned char*, size_t, int);
 */
 import "C"
 
 import (
+	"encoding/binary"
 	"errors"
 	"unsafe"
 
@@ -31,6 +33,7 @@ type glsBackend struct {
 	fixed       map[string]*glsPoint
 	cache       *ComputationCache
 	cachePrefix string
+	batch       bool
 }
 
 func init() {
@@ -62,6 +65,25 @@ func (b *glsBackend) withCache(c *ComputationCache, prefix string) Backend {
 	clone := *b
 	clone.cache, clone.cachePrefix = c, prefix
 	return &clone
+}
+
+func (b *glsBackend) withBatch() (Backend, error) {
+	if b.cache != nil {
+		return nil, errors.New("GLS254 batch mapping requires auth-cache=0")
+	}
+	clone := *b
+	clone.batch = true
+	return &clone, nil
+}
+
+func (b *glsBackend) prepare(raw []byte) (any, error) { return b.decode(raw) }
+
+func (b *glsBackend) applyPrepared(point any, remove, add [][]byte) ([]byte, error) {
+	p := point.(*glsPoint) // Only PrepareBranch can construct this private token.
+	if b.cache != nil {
+		return b.applyDecodedPoints(p[:], remove, add)
+	}
+	return b.applyRecords(nil, p[:], remove, add)
 }
 
 func glsPtr(raw []byte) *C.uchar {
@@ -116,6 +138,54 @@ func (b *glsBackend) contribution(m []byte) (*glsPoint, error) {
 	return p, err
 }
 func (b *glsBackend) Apply(previous []byte, remove, add [][]byte) ([]byte, error) {
+	if b.cache == nil {
+		return b.applyBatch(previous, remove, add)
+	}
+	return b.applyPoints(previous, remove, add)
+}
+
+// Batch the uncached decode, mappings and accumulation in one C call. Records
+// contain a tag (add/remove message or fixed point), uint64 LE length and bytes;
+// no Go pointers cross the boundary. Fixed empty-slot contributions stay reused.
+func (b *glsBackend) applyBatch(previous []byte, remove, add [][]byte) ([]byte, error) {
+	return b.applyRecords(previous, nil, remove, add)
+}
+
+func (b *glsBackend) applyRecords(previous, prepared []byte, remove, add [][]byte) ([]byte, error) {
+	if previous != nil && len(previous) != 32 {
+		return nil, errors.New("GLS254 accumulator length")
+	}
+	size := 0
+	for _, list := range [][][]byte{add, remove} {
+		for _, m := range list {
+			size += 9 + max(len(m), len(glsPoint{}))
+		}
+	}
+	records := make([]byte, 0, size)
+	for sign, list := range [][][]byte{add, remove} {
+		for _, m := range list {
+			tag := byte(sign)
+			if p := b.fixed[string(m)]; p != nil {
+				tag |= 2
+				m = p[:]
+			}
+			records = append(records, tag)
+			records = binary.LittleEndian.AppendUint64(records, uint64(len(m)))
+			records = append(records, m...)
+		}
+	}
+	raw := make([]byte, 32)
+	var batch C.int
+	if b.batch {
+		batch = 1
+	}
+	if C.incauth_gls_apply_batch(glsPtr(raw), glsPtr(previous), glsPtr(prepared), glsPtr(records), C.size_t(len(records)), batch) != 0 {
+		return nil, errors.New("invalid GLS254 accumulator or batch")
+	}
+	return raw, nil
+}
+
+func (b *glsBackend) applyPoints(previous []byte, remove, add [][]byte) ([]byte, error) {
 	var previousPoint []byte
 	if previous != nil {
 		p, err := b.decode(previous)
@@ -124,6 +194,10 @@ func (b *glsBackend) Apply(previous []byte, remove, add [][]byte) ([]byte, error
 		}
 		previousPoint = p[:]
 	}
+	return b.applyDecodedPoints(previousPoint, remove, add)
+}
+
+func (b *glsBackend) applyDecodedPoints(previousPoint []byte, remove, add [][]byte) ([]byte, error) {
 	// One C call combines all resolved points, with no C allocations and no
 	// compressed-point roundtrips between operations. Both cache kinds use the
 	// same 512+key-bytes accounting as R255, including state/storage together.

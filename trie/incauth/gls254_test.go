@@ -64,6 +64,49 @@ func TestGLS254CheckedCodec(t *testing.T) {
 	}
 }
 
+func TestGLS254BatchMatchesPoints(t *testing.T) {
+	for _, kind := range []uint8{Account, Storage} {
+		for _, batched := range []bool{false, true} {
+			s, err := NewScheme(GLS254, kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := s.backend.(*glsBackend)
+			b.batch = batched
+			messages := [][]byte{nil, []byte("hello"), bytes.Repeat([]byte{0x5a}, 4096), s.meta(3)}
+			for slot := uint8(0); slot < 16; slot++ {
+				messages = append(messages, s.edge(slot, Child{}), s.edge(slot, Child{true, Commitment{slot + 1}}))
+			}
+			var state []byte
+			for round := 0; round < 100; round++ {
+				var remove, add [][]byte
+				for i := 0; i < round%70; i++ {
+					add = append(add, messages[(round+i)%len(messages)])
+					remove = append(remove, messages[(round+2*i)%len(messages)])
+				}
+				before := bytes.Clone(state)
+				want, err := b.applyPoints(state, remove, add)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := b.Apply(state, remove, add)
+				if err != nil || !bytes.Equal(got, want) || !bytes.Equal(state, before) {
+					t.Fatalf("kind %d round %d: batch mismatch or input mutated: %v", kind, round, err)
+				}
+				state = got
+			}
+			// Apply must retain the codec checks even for an empty update.
+			badField := make([]byte, 32)
+			badField[15] = 128
+			for _, raw := range [][]byte{{}, make([]byte, 31), make([]byte, 33), badField} {
+				if _, err := b.Apply(raw, nil, nil); err == nil {
+					t.Fatal("batch accepted invalid old accumulator")
+				}
+			}
+		}
+	}
+}
+
 func TestGLS254SharedCacheConcurrency(t *testing.T) {
 	cache, _ := NewComputationCache(1, "unified")
 	var wg sync.WaitGroup
@@ -155,6 +198,144 @@ func BenchmarkAuthenticationBackend(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// Keep the original point-at-a-time path as the control, with caches off in
+// both cases. Measure the entire Scheme.Update, not just the C function.
+type glsPointsBackend struct{ *glsBackend }
+
+func (b glsPointsBackend) Apply(previous []byte, remove, add [][]byte) ([]byte, error) {
+	return b.applyPoints(previous, remove, add)
+}
+
+func BenchmarkGLS254Batch(b *testing.B) {
+	for _, dirty := range []int{1, 4, 16} {
+		for _, mode := range []string{"points", "batch"} {
+			b.Run(fmt.Sprintf("dirty%d/%s", dirty, mode), func(b *testing.B) {
+				s, err := NewScheme(GLS254, Storage)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if mode == "points" {
+					s.backend = glsPointsBackend{s.backend.(*glsBackend)}
+				}
+				var children [16]Child
+				for i := range children {
+					children[i] = Child{true, Commitment{byte(i + 1)}}
+				}
+				state, _, err := s.Build(children)
+				if err != nil {
+					b.Fatal(err)
+				}
+				changes := make([]Change, dirty)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for j := 0; j < b.N; j++ {
+					for i := range changes {
+						slot := (j + i) % 16
+						next := Child{Present: true}
+						binary.BigEndian.PutUint64(next.C[:8], uint64(j+100))
+						next.C[8] = byte(slot)
+						changes[i] = Change{uint8(slot), children[slot], next}
+						children[slot] = next
+					}
+					state, _, _, err = s.Update(state, 65535, changes)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestGLS254PreparedBranch(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		s, _ := NewScheme(GLS254, Storage)
+		if batched {
+			s, _ = s.WithGLSBatch()
+		}
+		var children [16]Child
+		children[0], children[1] = Child{true, Commitment{1}}, Child{true, Commitment{2}}
+		raw, c, err := s.Build(children)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.PrepareBranch(raw)
+		if err != nil || p.Commitment() != c {
+			t.Fatalf("prepare: %v", err)
+		}
+		changes := []Change{{0, children[0], Child{true, Commitment{3}}}}
+		want, wc, wm, err := s.Update(raw, 3, changes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[0] ^= 1 // Prepared point owns its state, not a view of caller memory.
+		for i := 0; i < 2; i++ {
+			got, gc, gm, err := s.UpdatePrepared(p, 3, changes)
+			if err != nil || !bytes.Equal(got, want) || gc != wc || gm != wm {
+				t.Fatalf("prepared update mutated its token or changed result: %v", err)
+			}
+		}
+		other, _ := NewScheme(GLS254, Account)
+		if _, _, _, err := other.UpdatePrepared(p, 3, changes); err == nil {
+			t.Fatal("accepted a token from another scheme")
+		}
+		if _, _, _, err := s.UpdatePrepared(new(PreparedBranch), 3, changes); err == nil {
+			t.Fatal("accepted a forged token")
+		}
+	}
+}
+
+// A disk-loaded branch is committed as a before-image, then updated. Include
+// initial checking in ALL four modes; reuse must not get a free predecoded point.
+func BenchmarkGLS254NodeUpdate(b *testing.B) {
+	for _, dirty := range []int{1, 4, 16} {
+		for _, mode := range []string{"baseline", "batch", "reuse", "both"} {
+			b.Run(fmt.Sprintf("dirty%d/%s", dirty, mode), func(b *testing.B) {
+				s, _ := NewScheme(GLS254, Storage)
+				if mode == "batch" || mode == "both" {
+					s, _ = s.WithGLSBatch()
+				}
+				var children [16]Child
+				for i := range children {
+					children[i] = Child{true, Commitment{byte(i + 1)}}
+				}
+				state, _, err := s.Build(children)
+				if err != nil {
+					b.Fatal(err)
+				}
+				changes := make([]Change, dirty)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for j := 0; j < b.N; j++ {
+					for i := range changes {
+						slot := (j + i) % 16
+						next := Child{Present: true}
+						binary.BigEndian.PutUint64(next.C[:8], uint64(j+100))
+						next.C[8] = byte(slot)
+						changes[i] = Change{uint8(slot), children[slot], next}
+						children[slot] = next
+					}
+					if mode == "reuse" || mode == "both" {
+						p, e := s.PrepareBranch(state)
+						if e != nil {
+							b.Fatal(e)
+						}
+						state, _, _, err = s.UpdatePrepared(p, 65535, changes)
+					} else {
+						if _, e := s.Branch(state); e != nil {
+							b.Fatal(e)
+						}
+						state, _, _, err = s.Update(state, 65535, changes)
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }

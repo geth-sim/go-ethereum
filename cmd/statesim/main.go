@@ -84,6 +84,8 @@ func run() (runErr error) {
 	authWorkers := flag.Int("auth-workers", 16, "authentication branch workers (1..16)")
 	authCache := flag.Int("auth-cache", 0, "additional authentication cache MiB, separate from trie cache")
 	authCacheMode := flag.String("auth-cache-mode", "unified", "unified, accumulator, contribution")
+	glsBatch := flag.Bool("gls-batch", false, "batch GLS254 field inversions (requires auth-cache=0)")
+	glsNodeReuse := flag.Bool("gls-node-reuse", false, "reuse checked GLS254 accumulator and commitment within decoded nodes")
 	measure := flag.Bool("measure", false, "detailed trie/cache statistics; serial hashing for measurement")
 	dbMeasure := flag.Bool("db-measure", false, "detailed LevelDB read/cache counters (requires instrumented build); diagnostic timings")
 	chainData := flag.Bool("store-chain-data", false, "persist blocks/transactions/receipts/indexes as well as trie nodes and code")
@@ -156,6 +158,7 @@ func run() (runErr error) {
 		return errors.New("require at least 16 file handles")
 	}
 	replay := &common.ReplayConfig{KeyScheme: *scheme, ShardPrefix: *shard, TileBlocks: *tile, TilePathPrefix: *tilePrefix, RunTargetNodes: *runTarget, Authentication: *auth, Codec: "fixed32-v1", EpochSize: *epoch, StateDepth: *a, StorageDepth: *s, SkipIntermediateRoot: *skip, AuthMode: *authMode, AuthWorkers: *authWorkers, AuthCacheMiB: *authCache, AuthCacheMode: *authCacheMode, Measure: *measure, StateOnly: !*chainData}
+	replay.GLSBatch, replay.GLSNodeReuse = *glsBatch, *glsNodeReuse
 	replay.SkipBlockRootChecks = !*verifyRoots
 	if _, err := trie.AuthenticationConfig(replay); err != nil {
 		return err

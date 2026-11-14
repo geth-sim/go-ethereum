@@ -373,6 +373,57 @@ func (s *Scheme) WithCache(cache *ComputationCache) *Scheme {
 	}
 	return &clone
 }
+
+// WithGLSBatch batches field inversions without changing the suite or encoding.
+// The global contribution cache uses a different execution path.
+func (s *Scheme) WithGLSBatch() (*Scheme, error) {
+	b, ok := s.backend.(interface{ withBatch() (Backend, error) })
+	if !ok {
+		return nil, errors.New("batch mapping requires GLS254")
+	}
+	backend, err := b.withBatch()
+	if err != nil {
+		return nil, err
+	}
+	clone := *s
+	clone.backend = backend
+	return &clone, nil
+}
+
+type preparedBackend interface {
+	prepare([]byte) (any, error)
+	applyPrepared(any, [][]byte, [][]byte) ([]byte, error)
+}
+
+// PreparedBranch owns a checked immutable point and its commitment. It is local
+// to a decoded trie node, never serialized or accepted from an external caller.
+// Private fields bind the point to the exact scheme that checked it.
+type PreparedBranch struct {
+	scheme *Scheme
+	point  any
+	c      Commitment
+}
+
+func (p *PreparedBranch) Commitment() Commitment { return p.c }
+
+func (s *Scheme) PrepareBranch(state []byte) (*PreparedBranch, error) {
+	b, ok := s.backend.(preparedBackend)
+	if !ok {
+		return nil, errors.New("backend does not support prepared branches")
+	}
+	p, err := b.prepare(state)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedBranch{scheme: s, point: p, c: s.digest(3, state)}, nil
+}
+
+func (s *Scheme) UpdatePrepared(p *PreparedBranch, mask uint16, changes []Change) ([]byte, Commitment, uint16, error) {
+	if p == nil || p.scheme != s {
+		return nil, Commitment{}, 0, errors.New("prepared branch belongs to a different scheme")
+	}
+	return s.update(nil, mask, changes, p)
+}
 func (s *Scheme) Type() uint8 { return s.kind }
 func (s *Scheme) StateSize() int {
 	if s.backend == nil {
@@ -398,10 +449,14 @@ func (s *Scheme) digest(tag byte, payload []byte) Commitment {
 	return c
 }
 func pathBytes(path []byte) ([]byte, error) {
+	return pathBytesCapacity(path, 0)
+}
+func pathBytesCapacity(path []byte, tail int) ([]byte, error) {
 	if len(path) > 64 {
 		return nil, errors.New("path length")
 	}
-	out := make([]byte, 1+(len(path)+1)/2)
+	length := 1 + (len(path)+1)/2
+	out := make([]byte, length, length+tail)
 	out[0] = byte(len(path))
 	for i, n := range path {
 		if n > 15 {
@@ -412,12 +467,12 @@ func pathBytes(path []byte) ([]byte, error) {
 	return out, nil
 }
 func (s *Scheme) Leaf(path, value []byte) (Commitment, error) {
-	p, err := pathBytes(path)
-	if err != nil {
-		return Commitment{}, err
-	}
 	if len(value) > maxValueSize {
 		return Commitment{}, errors.New("value size")
+	}
+	p, err := pathBytesCapacity(path, 4+len(value))
+	if err != nil {
+		return Commitment{}, err
 	}
 	var size [4]byte
 	binary.BigEndian.PutUint32(size[:], uint32(len(value)))
@@ -429,18 +484,24 @@ func (s *Scheme) Extension(path []byte, child Commitment) (Commitment, error) {
 	if len(path) == 0 || child == s.empty {
 		return Commitment{}, errors.New("empty extension")
 	}
-	p, err := pathBytes(path)
+	p, err := pathBytesCapacity(path, 32)
 	if err != nil {
 		return Commitment{}, err
 	}
 	return s.digest(2, append(p, child[:]...)), nil
 }
 func (s *Scheme) meta(mask uint16) []byte {
-	p := append([]byte{}, s.domain...)
+	p := make([]byte, len(s.domain), len(s.domain)+3)
+	copy(p, s.domain)
 	return append(p, 0x10, byte(mask>>8), byte(mask))
 }
 func (s *Scheme) edge(slot uint8, c Child) []byte {
-	p := append([]byte{}, s.domain...)
+	size := len(s.domain) + 3
+	if c.Present {
+		size += len(c.C)
+	}
+	p := make([]byte, len(s.domain), size)
+	copy(p, s.domain)
 	p = append(p, 0x11, slot, 0)
 	if c.Present {
 		p[len(p)-1] = 1
@@ -499,7 +560,8 @@ func (s *Scheme) Build(children [16]Child) ([]byte, Commitment, error) {
 		c := s.digest(3, p)
 		return append([]byte{}, c[:]...), c, nil
 	}
-	add := [][]byte{s.meta(mask)}
+	add := make([][]byte, 1, 17)
+	add[0] = s.meta(mask)
 	for i, c := range children {
 		add = append(add, s.edge(uint8(i), c))
 	}
@@ -514,6 +576,10 @@ func (s *Scheme) Build(children [16]Child) ([]byte, Commitment, error) {
 // Update trusts old child commitments obtained from a previously verified local
 // state. It is not a verifier for adversarial update witnesses.
 func (s *Scheme) Update(state []byte, mask uint16, changes []Change) ([]byte, Commitment, uint16, error) {
+	return s.update(state, mask, changes, nil)
+}
+
+func (s *Scheme) update(state []byte, mask uint16, changes []Change, prepared *PreparedBranch) ([]byte, Commitment, uint16, error) {
 	if s.backend == nil {
 		return nil, Commitment{}, 0, ErrFullRequired
 	}
@@ -521,7 +587,11 @@ func (s *Scheme) Update(state []byte, mask uint16, changes []Change) ([]byte, Co
 		return nil, Commitment{}, 0, errors.New("old branch mask")
 	}
 	newMask, seen := mask, uint16(0)
-	var remove, add [][]byte
+	if len(changes) > 16 {
+		return nil, Commitment{}, 0, errors.New("invalid change")
+	}
+	remove := make([][]byte, 0, len(changes)+1)
+	add := make([][]byte, 0, len(changes)+1)
 	for _, x := range changes {
 		if x.Slot >= 16 || seen&(1<<x.Slot) != 0 || x.Old.Present != (mask&(1<<x.Slot) != 0) || !s.validChild(x.Old) || !s.validChild(x.New) {
 			return nil, Commitment{}, 0, errors.New("invalid change")
@@ -545,7 +615,13 @@ func (s *Scheme) Update(state []byte, mask uint16, changes []Change) ([]byte, Co
 		remove = append(remove, s.meta(mask))
 		add = append(add, s.meta(newMask))
 	}
-	next, err := s.backend.Apply(state, remove, add)
+	var next []byte
+	var err error
+	if prepared != nil {
+		next, err = s.backend.(preparedBackend).applyPrepared(prepared.point, remove, add)
+	} else {
+		next, err = s.backend.Apply(state, remove, add)
+	}
 	if err != nil {
 		return nil, Commitment{}, 0, err
 	}

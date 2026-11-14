@@ -24,6 +24,8 @@ type ReplayConfig struct {
 	AuthWorkers          int
 	AuthCacheMiB         int
 	AuthCacheMode        string
+	GLSBatch             bool // batch field inversions; execution only, same auth format
+	GLSNodeReuse         bool // reuse checked accumulator/commitment within a decoded node
 	Measure              bool // detailed counters; performance runs leave this disabled
 	StateOnly            bool // chain records stay in bounded memory; state data reaches disk
 	Codec                string
@@ -63,6 +65,12 @@ func (c *ReplayConfig) Version() uint64     { return c.version.Load() }
 func (c *ReplayConfig) SetVersion(v uint64) { c.version.Store(v) }
 
 func (c *ReplayConfig) Validate() error {
+	if (c.GLSBatch || c.GLSNodeReuse) && c.Authentication != "gls254" {
+		return fmt.Errorf("GLS execution options require gls254 authentication")
+	}
+	if c.GLSBatch && c.AuthCacheMiB != 0 {
+		return fmt.Errorf("GLS batch mapping requires auth-cache=0")
+	}
 	if c.AuthEnabled() {
 		if c.CanonicalHashing() {
 			return fmt.Errorf("H/PBSS use canonical Keccak; select a structured key for experimental auth")
