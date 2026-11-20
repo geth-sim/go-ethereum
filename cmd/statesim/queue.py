@@ -190,6 +190,19 @@ def clone_checkpoint(job, datadir):
         publish(datadir / "clone.json", {**source, "created_at": now(), "method": "reflink"})
 
 
+def predecessor_queue(after, lock_path):
+    path = Path(after["plan"])
+    if not path.is_absolute() or digest(path) != after["plan_sha256"]:
+        raise ValueError("predecessor queue plan missing or changed")
+    plan = json.loads(path.read_text())
+    if plan.get("version") != 1 or not plan.get("jobs") or Path(plan["lock_file"]).resolve() != lock_path.resolve():
+        raise ValueError("predecessor queue must use the same experiment lock")
+    state = json.loads(path.with_suffix(".state.json").read_text())
+    if state["plan_sha256"] != after["plan_sha256"]:
+        raise ValueError("predecessor queue state belongs to a different plan")
+    return plan, state
+
+
 def run(plan_path, check=False, poll=30):
     raw = plan_path.read_bytes()
     plan = json.loads(raw)
@@ -200,10 +213,17 @@ def run(plan_path, check=False, poll=30):
     lock_path = Path(plan["lock_file"])
     if not lock_path.is_absolute():
         raise ValueError("lock_file must be an absolute path shared by all experiment queues")
-    with lock_path.open("a+") as lock:
+    after_queue = plan.get("after_queue")
+    if after_queue and plan.get("after"):
+        raise ValueError("use only one predecessor: after or after_queue")
+    with Path(str(plan_path) + ".lock").open("a+") as registration, lock_path.open("a+") as lock:
+        # A successor may wait outside the shared experiment lock, but only
+        # one runner may own its plan/state file while doing so.
+        fcntl.flock(registration, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # The child inherits this lock: killing the runner cannot allow another
         # queue to start a benchmark while its orphaned child is still running.
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not after_queue:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = {"plan_sha256": plan_hash}
         if state_path.exists():
             state = json.loads(state_path.read_text())
@@ -237,9 +257,28 @@ def run(plan_path, check=False, poll=30):
             after = plan.get("after")
             if after and any(p == Path(after["datadir"]).resolve() for p in outputs):
                 raise ValueError("output must not overwrite the predecessor")
+            if after_queue:
+                previous, _ = predecessor_queue(after_queue, lock_path)
+                previous_outputs = {Path(flag(j["argv"], "datadir")).resolve() for j in previous["jobs"]}
+                if previous_outputs.intersection(outputs):
+                    raise ValueError("output must not overwrite the predecessor queue")
             if check:
                 print("Preflight passed. No experiment started.", flush=True)
                 return
+            if after_queue:
+                status("waiting", predecessor_queue=after_queue)
+                heartbeat = 0
+                while identity(after_queue["process"]["pid"]) == after_queue["process"]:
+                    if time.monotonic() >= heartbeat:
+                        print(f"{now()} waiting for predecessor queue PID {after_queue['process']['pid']}", flush=True)
+                        heartbeat = time.monotonic() + 600
+                    time.sleep(poll)
+                previous, previous_state = predecessor_queue(after_queue, lock_path)
+                if previous_state["status"] != "complete":
+                    raise ValueError("predecessor queue did not complete; successor will not start")
+                for job in previous["jobs"]:
+                    completed(Path(flag(job["argv"], "datadir")), int(flag(job["argv"], "until")))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if after:
                 status("waiting", predecessor=after)
                 heartbeat = 0

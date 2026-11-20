@@ -256,6 +256,14 @@ An optional `after` object waits for an existing wrapper process: supply
 `process` from `queue.identity(pid)`, `exit_file`, `datadir` and `target`.
 The wrapper must record its exit code before exiting.
 
+To follow an already running queue, create a new plan with the same `lock_file`
+and `"after_queue": {"plan": "/results/previous.json", "plan_sha256": "...",
+"process": {"pid": 123, "start_ticks": "...", "boot_id": "..."}}`.
+Capture `process` with `queue.identity(pid)` for the previous queue runner.
+The successor waits without holding the experiment lock, then requires the
+previous runner to exit, its queue status to be `complete`, and every target's
+completion record and checkpoint to match. Do not edit a running queue's plan.
+
 ## Schemes and authentication
 
 `common/research.go` defines configuration and encoders. Hashdb schemes retain

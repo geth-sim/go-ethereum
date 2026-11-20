@@ -202,6 +202,61 @@ if mode == 'error': sys.exit(2)
         self.invoke(1)
         self.assertFalse((self.root / "first").exists())
 
+    def start_predecessor_queue(self, mode="complete"):
+        plan = self.root / "previous.json"
+        job = self.job("previous")
+        job["env"] = {"WAIT": "0.5", "MODE": mode}
+        plan.write_text(json.dumps({"version": 1, "lock_file": self.config["lock_file"], "jobs": [job]}))
+        runner = subprocess.Popen([sys.executable, str(SOURCE), str(plan)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def stop():
+            if runner.poll() is None:
+                runner.terminate()
+            runner.wait(timeout=5)
+        self.addCleanup(stop)
+        process = queue.identity(runner.pid)
+        deadline = time.monotonic() + 5
+        while not (self.root / "previous/pid").exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.config["after_queue"] = {"plan": str(plan), "plan_sha256": queue.digest(plan), "process": process}
+        return runner
+
+    def test_successor_waits_outside_shared_lock_then_runs(self):
+        runner = self.start_predecessor_queue()
+        self.invoke(check=True)  # Preflight is allowed while the predecessor owns the lock.
+        self.assertIsNone(runner.poll())
+        self.assertFalse((self.root / "first").exists())
+        start = time.monotonic()
+        queue.run(self.plan, poll=0.01)
+        self.assertGreater(time.monotonic() - start, 0.1)
+        self.assertEqual(runner.wait(), 0)
+        queue.completed(self.root / "first", 2)
+        self.assertEqual(json.loads(self.plan.with_suffix(".state.json").read_text())["status"], "complete")
+
+    def test_failed_predecessor_queue_never_starts_successor(self):
+        runner = self.start_predecessor_queue("error")
+        self.plan.write_text(json.dumps(self.config))
+        with self.assertRaisesRegex(ValueError, "predecessor queue did not complete"):
+            queue.run(self.plan, poll=0.01)
+        self.assertEqual(runner.wait(), 1)
+        self.assertFalse((self.root / "first").exists())
+        self.assertEqual(json.loads(self.plan.with_suffix(".state.json").read_text())["status"], "failed")
+
+    def test_predecessor_queue_plan_and_completion_are_rechecked(self):
+        runner = self.start_predecessor_queue()
+        self.assertEqual(runner.wait(), 0)
+        # A successful queue status alone is insufficient if its final record is incomplete.
+        (self.root / "previous/simblocks.jsonl").write_text('{"Type":"stopped","Head":2}\n')
+        self.plan.write_text(json.dumps(self.config))
+        with self.assertRaisesRegex(ValueError, "missing completion"):
+            queue.run(self.plan, poll=0.01)
+        self.assertFalse((self.root / "first").exists())
+        self.plan = self.root / "changed.json"
+        self.config["after_queue"]["plan_sha256"] = "changed"
+        self.invoke(1, check=True)
+
     def test_lock_survives_runner_death(self):
         self.config["jobs"] = [self.job("long")]
         self.config["jobs"][0]["env"] = {"WAIT": "30"}
