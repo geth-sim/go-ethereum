@@ -129,8 +129,9 @@ Use `build/bin/statesim -h` for all flags. Sizes below are MiB.
 | `-db-engine`, `-compression` | `pebble`, `snappy`; LevelDB/Pebble, Snappy/none, and Zstd for Pebble. Other engine policies stay native. |
 | `-archive` | `true` for hashdb: flush each block and retain history. `false` uses native dirty buffering/GC. PBSS supports native full mode only. |
 | `-store-chain-data` | `false`: persist trie nodes/code; chain records/root mappings use a bounded 512-block memory window. `true` also persists chain data. |
-| `-prefetch`, `-snapshot-cache` | `false`, `0`. A positive snapshot budget enables hashdb snapshots; PBSS always stores flat state. |
-| `-cache`, `-db-cache`, `-trie-cache` | Base 4096; DB gets 50%, clean trie gets the remainder after dirty/snapshot budgets. Explicit DB/trie sizes override allocation. |
+| `-prefetch`, `-snapshot` | Both default to `false`. `-snapshot` enables a mode-dependent flat-state read cache; PBSS always stores flat state. |
+| `-snapshot-cache` | MiB override; default `-1` uses the mode's percentage when snapshots are enabled. A positive value also enables snapshots for existing commands; `0` disables. Contradictory explicit flags are rejected. |
+| `-cache`, `-db-cache`, `-trie-cache` | Base 4096 MiB. DB/trie default to `-1` (auto); explicit allocations must also fit the base budget. Authentication cache is separate. |
 | `-auth-cache` | Additional authentication cache, separate from Geth/DB caches; default 0. |
 | `-drop-os-cache` | `false`; Linux `sync` + `drop_caches=3` before DB open. Requires noninteractive sudo; failure aborts. |
 | `-measure`, `-db-measure` | `false`; either enables diagnostic mode, whose timings are not performance results. |
@@ -139,8 +140,19 @@ Use `build/bin/statesim -h` for all flags. Sizes below are MiB.
 | `-verify-block-roots`, `-verify-state` | `false`; skip trusted-input tx/uncle/receipt commitment rechecks and final full-state audit. State/auth roots are still calculated. |
 | `-skip-intermediate-root` | `true`; hash at block end, including pre-Byzantium blocks. Transaction finalisation remains. |
 
-With snapshots off, archive DB/clean budgets are 2048/2048; non-archive
-DB/clean/dirty budgets are 2048/1024/1024. PBSS caps its write buffer at 256.
+Automatic allocations follow Geth's hashdb percentages:
+
+| Mode | Snapshot | DB | Clean trie | Dirty trie | Snapshot cache |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Archive | OFF | 50% | 50% | 0% | 0% |
+| Archive | ON | 50% | 30% | 0% | 20% |
+| Non-archive | OFF | 50% | 25% | 25% | 0% |
+| Non-archive | ON | 50% | 15% | 25% | 10% |
+
+For example, `-cache 4096 -archive=false -snapshot` allocates
+2048/615/1024/409 MiB to DB/clean/dirty/snapshot; integer remainders go to clean
+trie. Overrides exceeding `-cache` fail before DB initialization or careful-run
+cleanup. PBSS uses the non-archive allocation and caps its write buffer at 256.
 These are budgets, not RSS limits. Preimages are disabled. State-only mode still
 serializes chain records in memory. Snapshots and PBSS history count toward disk size.
 

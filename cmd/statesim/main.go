@@ -78,7 +78,8 @@ func run() (runErr error) {
 	skip := flag.Bool("skip-intermediate-root", true, "hash only at block end before Byzantium, uniformly across schemes")
 	verifyRoots := flag.Bool("verify-block-roots", false, "recompute/verify transaction, uncle and receipt roots; state/auth calculation always remains enabled")
 	prefetch := flag.Bool("prefetch", false, "enable both speculative transaction and trie-path prefetching")
-	snapshotCache := flag.Int("snapshot-cache", 0, "flat-state read cache MiB; 0 disables hashdb snapshots (PBSS keeps flat-state storage)")
+	snapshot := flag.Bool("snapshot", false, "enable hashdb snapshots with a mode-dependent cache budget (PBSS always stores flat state)")
+	snapshotCache := flag.Int("snapshot-cache", -1, "flat-state read cache MiB; -1 uses 20% archive/10% non-archive when enabled, 0 disables; a positive size also enables snapshots")
 	auth := flag.String("auth", "none", "none, keccak, ristretto255, p256, gls254")
 	authMode := flag.String("auth-mode", "auto", "auto, full, incremental")
 	authWorkers := flag.Int("auth-workers", 16, "authentication branch workers (1..16)")
@@ -98,8 +99,8 @@ func run() (runErr error) {
 		diskStatsDefault = time.Second
 	}
 	diskStatsInterval := flag.Duration("disk-stats-interval", diskStatsDefault, "Linux device I/O sampling interval, including performance mode; 0 disables disk_io.jsonl")
-	cache := flag.Int("cache", 4096, "base cache budget MiB for automatic allocation; explicit per-cache sizes override it")
-	trieCache := flag.Int("trie-cache", -1, "clean-node cache MiB; -1 assigns the remaining budget after DB, snapshot and write buffer")
+	cache := flag.Int("cache", 4096, "base cache budget MiB; DB, clean trie, dirty trie and snapshot allocations must fit (auth-cache is additional)")
+	trieCache := flag.Int("trie-cache", -1, "clean-node cache MiB; -1 assigns the remaining budget after DB, snapshot and dirty trie")
 	dbCache := flag.Int("db-cache", -1, "database cache allowance MiB; -1 assigns 50% of -cache")
 	dbEngine := flag.String("db-engine", "pebble", "leveldb or pebble")
 	compression := flag.String("compression", "snappy", "snappy, none, or zstd (Pebble only)")
@@ -178,6 +179,12 @@ func run() (runErr error) {
 	cleanStop := !*archive
 	var dirtyCache int
 	var err error
+	snapshotExplicit := false
+	flag.Visit(func(f *flag.Flag) { snapshotExplicit = snapshotExplicit || f.Name == "snapshot" })
+	*snapshot, *snapshotCache, err = replaySnapshotCache(*cache, *snapshot, snapshotExplicit, *snapshotCache, !*archive)
+	if err != nil {
+		return err
+	}
 	*dbCache, *trieCache, dirtyCache, err = replayCacheSizes(*cache, *dbCache, *trieCache, *snapshotCache, !*archive)
 	if err != nil {
 		return err
@@ -1092,29 +1099,6 @@ func (d replayDescriptor) compatible(next replayDescriptor) bool {
 		d.Replay.PersistenceID() == next.Replay.PersistenceID() && d.NonArchive == next.NonArchive &&
 		(d.Replay.KeyScheme == "PBSS" || (d.SnapshotMiB > 0) == (next.SnapshotMiB > 0)) &&
 		d.Engine == next.Engine && d.Compression == next.Compression
-}
-
-// Match the legacy/Geth split: 50% DB, 50% state in hashdb archive;
-// Non-archive mode reserves 25% for dirty nodes (native pathdb applies its own cap).
-// Snapshot memory is taken from clean-node memory, not added on top.
-func replayCacheSizes(total, db, trie, snapshot int, nonArchive bool) (int, int, int, error) {
-	if total < 32 || total > 1<<20 || db < -1 || trie < -1 || snapshot < 0 || snapshot > 1<<20 {
-		return 0, 0, 0, errors.New("invalid cache budget; require -cache >=32, per-cache sizes >=0 or -1 for auto")
-	}
-	dirty := 0
-	if nonArchive {
-		dirty = total * 25 / 100
-	}
-	if db == -1 {
-		db = total * 50 / 100
-	}
-	if trie == -1 {
-		trie = total - db - dirty - snapshot
-	}
-	if db < 16 || db > 1<<20 || trie < 0 || trie > 1<<20 {
-		return 0, 0, 0, errors.New("cache budget exhausted or invalid: require DB >=16 MiB and nonnegative remaining trie cache")
-	}
-	return db, trie, dirty, nil
 }
 
 func validateDatabaseOptions(engine, compression string) error {
