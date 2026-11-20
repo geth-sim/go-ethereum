@@ -180,6 +180,8 @@ def clone_checkpoint(job, datadir):
                         str(original_db), str(database)], check=True)
         for name in ("replay.json", "checkpoint.json"):
             shutil.copy2(origin / name, datadir / name)
+        if json.loads((datadir / "checkpoint.json").read_text()).get("OwnerIDs"):
+            shutil.copy2(origin / "owner_ids.log", datadir / "owner_ids.log")
         description = json.loads((datadir / "replay.json").read_text())
         description["DatabasePath"] = str(database.resolve())
         publish(datadir / "replay.json", description)

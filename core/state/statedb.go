@@ -937,6 +937,10 @@ func (s *StateDB) finaliseAmsterdam(rules params.Rules) *bal.ConstructionBlockAc
 func (s *StateDB) IntermediateRoot(rules params.Rules) common.Hash {
 	// Finalise all the dirty storage states and write them into the tries
 	s.Finalise(rules)
+	if err := s.registerReplayOwners(); err != nil {
+		s.setError(err)
+		return common.Hash{}
+	}
 
 	// Initialize the trie if it's not constructed yet. If the prefetch
 	// is enabled, the trie constructed below will be replaced by the

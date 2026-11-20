@@ -1,6 +1,7 @@
 package common
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,8 +20,10 @@ type ReplayConfig struct {
 	runID                atomic.Uint64
 	runPending           uint64
 	KeyScheme            string
-	Authentication       string // none, keccak, ristretto255, p256, gls254
-	AuthMode             string // full or incremental
+	OwnerIDMode          string         `json:",omitempty"` // empty/prefix or sequential
+	OwnerIDs             ReplayOwnerIDs `json:"-"`
+	Authentication       string         // none, keccak, ristretto255, p256, gls254
+	AuthMode             string         // full or incremental
 	AuthWorkers          int
 	AuthCacheMiB         int
 	AuthCacheMode        string
@@ -49,13 +52,21 @@ type ReplayConfig struct {
 // TrieNodeContext describes the location BEFORE a short node's own key fragment.
 // Owner is the full account-address hash for storage, zero for the account trie.
 type TrieNodeContext struct {
-	Version  uint64
-	Owner    Hash
-	Path     []byte // nibbles, borrowed for this call only
-	Depth    int    // structural hops, used only by legacy DepthSplit/DepthEpoch
-	LeafPath []byte // complete account key nibbles for ForestVP
-	Digest   Hash   // original digest for hybrid legacy layouts
-	Branch   bool
+	Version   uint64
+	Owner     Hash
+	StorageID uint64 // sequential locator ID, resolved once per storage hash
+	Path      []byte // nibbles, borrowed for this call only
+	Depth     int    // structural hops, used only by legacy DepthSplit/DepthEpoch
+	LeafPath  []byte // complete account key nibbles for ForestVP
+	Digest    Hash   // original digest for hybrid legacy layouts
+	Branch    bool
+}
+
+// ReplayOwnerIDs is prepared before parallel storage hashing. Lookup never
+// allocates: assigning IDs in worker completion order would change DB layout.
+type ReplayOwnerIDs interface {
+	Register([]Hash) error
+	Lookup(Hash) (uint64, bool)
 }
 
 // CanonicalHashing leaves Ethereum commitments and proofs unchanged.
@@ -65,6 +76,15 @@ func (c *ReplayConfig) Version() uint64     { return c.version.Load() }
 func (c *ReplayConfig) SetVersion(v uint64) { c.version.Store(v) }
 
 func (c *ReplayConfig) Validate() error {
+	switch c.OwnerIDMode {
+	case "", "prefix":
+	case "sequential":
+		if !c.StateOnly || c.EncodeKey != nil || (c.KeyScheme != "VP" && c.KeyScheme != "PV" && c.KeyScheme != "Outward") {
+			return fmt.Errorf("sequential owner IDs require state-only VP, PV or Outward")
+		}
+	default:
+		return fmt.Errorf("unknown owner ID mode %q", c.OwnerIDMode)
+	}
 	if (c.GLSBatch || c.GLSNodeReuse) && c.Authentication != "gls254" {
 		return fmt.Errorf("GLS execution options require gls254 authentication")
 	}
@@ -150,6 +170,18 @@ func (c *ReplayConfig) NodeKey(n TrieNodeContext) (Hash, error) {
 		return c.hybridKey(n)
 	}
 	storage := n.Owner != (Hash{})
+	owner := n.Owner
+	if storage && c.OwnerIDMode == "sequential" {
+		id := n.StorageID
+		if id == 0 && c.OwnerIDs != nil {
+			id, _ = c.OwnerIDs.Lookup(n.Owner)
+		}
+		if id == 0 {
+			return Hash{}, fmt.Errorf("unregistered storage owner %s", n.Owner)
+		}
+		owner = Hash{}
+		binary.BigEndian.PutUint64(owner[4:12], id)
+	}
 	width := 53
 	if storage {
 		width = 29
@@ -179,7 +211,7 @@ func (c *ReplayConfig) NodeKey(n TrieNodeContext) (Hash, error) {
 	location := func() {
 		if storage {
 			put(15, 4)
-			for _, b := range n.Owner[:12] {
+			for _, b := range owner[:12] {
 				put(uint64(b), 8)
 			}
 		} else {
@@ -556,11 +588,16 @@ func (c *ReplayConfig) AdvanceRun(nodes uint64) {
 // PersistenceID excludes execution-only cache/worker/measurement settings, so
 // the same state checkpoint can benchmark them without rebuilding from genesis.
 func (c *ReplayConfig) PersistenceID() string {
+	ownerMode := c.OwnerIDMode
+	if ownerMode == "prefix" {
+		ownerMode = "" // Preserve pre-registry database format identifiers.
+	}
 	data, _ := json.Marshal(struct {
 		Scheme, Codec, Authentication                         string
 		Epoch, Tile, RunTarget                                uint64
 		StateDepth, StorageDepth, ShardPrefix, TilePathPrefix int
 		StateOnly, SkipIntermediateRoot                       bool
-	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot})
+		OwnerID                                               string `json:",omitempty"`
+	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot, ownerMode})
 	return string(data)
 }

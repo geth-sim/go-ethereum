@@ -31,6 +31,23 @@ Fresh runs reject existing result directories. To resume, use
 `-resume -datadir /experiments/results/h-01`; the DB path is read from `replay.json`.
 Results from a replaced careful-run DB remain readable but cannot resume it.
 
+For state-only `VP`, `PV` or `Outward`, `-owner-id sequential` assigns stable
+64-bit storage-owner IDs in the existing 96-bit field. The default `prefix`
+retains the legacy truncated owner hash; it does not resolve prefix collisions.
+Sequential IDs are assigned by sorted full owner hash among new owners in each
+block, before parallel hashing, and are never recycled. Key/path widths stay
+unchanged. This option requires a fresh DB; it cannot convert an existing run.
+
+`owner_ids.log` lives in the result directory, outside the trie/code DB. It
+appends only new assignments, with checksums, and rebuilds an in-memory index at
+startup. Checkpoints sync this log before the DB and bind its exact prefix with
+a digest. Recovery discards only the uncheckpointed tail. Keep the log with its
+checkpoint and DB; queue clones copy it automatically. Disk samples distinguish
+`DiskSize` (DB), `OwnerMappingSize`, and `TotalStorageSize` (their sum), and record
+`OwnerCount`. Registry work is included in replay time; its memory is additional
+to configured cache budgets. Paths beyond the fixed codec capacity still fail
+explicitly; sequential owner IDs do not implement path overflow handling.
+
 Performance builds use upstream engines pinned in `go.mod`. Detailed LevelDB
 measurement requires the instrumentation fork, supplied as a local checkout or
 published `module@branch-or-commit`:

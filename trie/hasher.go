@@ -30,15 +30,16 @@ import (
 // hasher is a type used for the trie Hash operation. A hasher has some
 // internal preallocated temp space
 type hasher struct {
-	replay   *common.ReplayConfig
-	owner    common.Hash
-	depth    int
-	version  uint64
-	path     []byte
-	sha      crypto.KeccakState
-	tmp      []byte
-	encbuf   rlp.EncoderBuffer
-	parallel bool // Whether to use parallel threads when hashing
+	replay    *common.ReplayConfig
+	owner     common.Hash
+	storageID uint64
+	depth     int
+	version   uint64
+	path      []byte
+	sha       crypto.KeccakState
+	tmp       []byte
+	encbuf    rlp.EncoderBuffer
+	parallel  bool // Whether to use parallel threads when hashing
 }
 
 // hasherPool holds pureHashers
@@ -58,6 +59,7 @@ func newHasher(parallel bool) *hasher {
 	h.replay = nil
 	h.path = nil
 	h.depth = 0
+	h.storageID = 0
 	return h
 }
 
@@ -170,6 +172,7 @@ func (h *hasher) encodeFullNode(n *fullNode) []byte {
 				childHasher := newHasher(false)
 				if h.replay != nil {
 					childHasher.replay, childHasher.owner, childHasher.version = h.replay, h.owner, h.version
+					childHasher.storageID = h.storageID
 					childHasher.depth = h.depth + 1
 					childHasher.path = append(append([]byte(nil), h.path...), byte(i))
 				}
@@ -262,7 +265,7 @@ func (h *hasher) researchKey(digest []byte, original node, branch bool) []byte {
 		start := time.Now()
 		defer func() { h.replay.Counters().ModifyHashes.Add(int64(time.Since(start))) }()
 	}
-	context := common.TrieNodeContext{Version: h.version, Owner: h.owner, Path: h.path, Branch: branch, Depth: h.depth, Digest: common.BytesToHash(digest)}
+	context := common.TrieNodeContext{Version: h.version, Owner: h.owner, StorageID: h.storageID, Path: h.path, Branch: branch, Depth: h.depth, Digest: common.BytesToHash(digest)}
 	if h.replay.KeyScheme == "ForestVP" || h.replay.EncodeKey != nil {
 		if short, ok := original.(*shortNode); ok && hasTerm(short.Key) {
 			context.LeafPath = append(append([]byte(nil), h.path...), short.Key[:len(short.Key)-1]...)

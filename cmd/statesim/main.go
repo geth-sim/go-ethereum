@@ -68,6 +68,7 @@ func run() (runErr error) {
 	dropOSCache := flag.Bool("drop-os-cache", false, "Linux: sync and drop system-wide page/dentry/inode caches before DB open; requires noninteractive sudo")
 	archive := flag.Bool("archive", true, "retain all hashdb states; false uses native dirty-cache GC (PBSS defaults to false)")
 	scheme := flag.String("scheme", "H", "H, PBSS (native pathdb), VP, PV, Outward and legacy candidate names (see README)")
+	ownerMode := flag.String("owner-id", "prefix", "storage owner locator: prefix (legacy 96-bit) or sequential (state-only VP/PV/Outward)")
 	shard := flag.Int("shard-prefix", 1, "ShardVP owner prefix nibbles: 1,2,4")
 	tile := flag.Uint64("tile-blocks", 128, "ATileVP version tile size")
 	tilePrefix := flag.Int("tile-path-prefix", 1, "ATileVP storage path prefix nibbles")
@@ -159,6 +160,7 @@ func run() (runErr error) {
 		return errors.New("require at least 16 file handles")
 	}
 	replay := &common.ReplayConfig{KeyScheme: *scheme, ShardPrefix: *shard, TileBlocks: *tile, TilePathPrefix: *tilePrefix, RunTargetNodes: *runTarget, Authentication: *auth, Codec: "fixed32-v1", EpochSize: *epoch, StateDepth: *a, StorageDepth: *s, SkipIntermediateRoot: *skip, AuthMode: *authMode, AuthWorkers: *authWorkers, AuthCacheMiB: *authCache, AuthCacheMode: *authCacheMode, Measure: *measure, StateOnly: !*chainData}
+	replay.OwnerIDMode = *ownerMode
 	replay.GLSBatch, replay.GLSNodeReuse = *glsBatch, *glsNodeReuse
 	replay.SkipBlockRootChecks = !*verifyRoots
 	if _, err := trie.AuthenticationConfig(replay); err != nil {
@@ -291,6 +293,18 @@ func run() (runErr error) {
 		}
 	}
 	var osCacheDroppedAt time.Time
+	var owners *ownerIDLog
+	if replay.OwnerIDMode == "sequential" {
+		if *resume && checkpoint.OwnerIDs == nil {
+			return errors.New("sequential owner IDs require a matching registry checkpoint")
+		}
+		owners, err = openOwnerIDs(filepath.Join(*dir, ownerIDFilename), checkpoint.OwnerIDs)
+		if err != nil {
+			return err
+		}
+		defer owners.Close()
+		replay.OwnerIDs = owners
+	}
 	var osCachePreparationTime time.Duration
 	if *dropOSCache {
 		fmt.Fprintln(os.Stderr, "preparing OS caches before DB open (sync + drop_caches=3)")
@@ -662,7 +676,7 @@ func run() (runErr error) {
 			}
 			checkpoint.Head = core.ReplayResult{Number: current.Number.Uint64(), BlockHash: current.Hash(), CanonicalRoot: current.Root, ReplayRoot: root}
 		}
-		if err := saveReplayCheckpoint(*dir, kv, checkpoint); err != nil {
+		if err := saveReplayCheckpoint(*dir, kv, checkpoint, owners); err != nil {
 			return err
 		}
 		if cleanStop {
@@ -702,13 +716,13 @@ func run() (runErr error) {
 		}
 		if *checkpointInterval > 0 && current-lastCheckpoint >= *checkpointInterval {
 			checkpoint.Head = lastResult
-			if err := saveReplayCheckpoint(*dir, kv, checkpoint); err != nil {
+			if err := saveReplayCheckpoint(*dir, kv, checkpoint, owners); err != nil {
 				return err
 			}
 			lastCheckpoint = current
 		}
 		if *diskInterval > 0 && current-lastSample >= *diskInterval {
-			if err := recordDiskSize(enc, dbPath, current, console); err != nil {
+			if err := recordDiskSize(enc, dbPath, current, console, owners); err != nil {
 				return err
 			}
 			if err := recordProgressAndCache(current, "replay"); err != nil {
@@ -745,7 +759,7 @@ func run() (runErr error) {
 			}{"stopped", head}); err != nil {
 				return err
 			}
-			if err := recordDiskSize(enc, dbPath, head, console); err != nil {
+			if err := recordDiskSize(enc, dbPath, head, console, owners); err != nil {
 				return err
 			}
 			if err := recordEngine(head); err != nil {
@@ -787,7 +801,7 @@ func run() (runErr error) {
 			return err
 		}
 	}
-	if err := recordDiskSize(enc, dbPath, head, console); err != nil {
+	if err := recordDiskSize(enc, dbPath, head, console, owners); err != nil {
 		return err
 	}
 	if err := recordEngine(head); err != nil {
@@ -861,10 +875,17 @@ type replayCheckpoint struct {
 	Genesis     core.ReplayRoot
 	Head        core.ReplayResult
 	RecentRoots map[common.Hash]core.ReplayRoot `json:",omitempty"` // hashdb non-archive GC context
+	OwnerIDs    *ownerIDCheckpoint              `json:",omitempty"`
 }
 
-func saveReplayCheckpoint(dir string, db ethdb.KeyValueStore, checkpoint replayCheckpoint) error {
+func saveReplayCheckpoint(dir string, db ethdb.KeyValueStore, checkpoint replayCheckpoint, owners *ownerIDLog) error {
 	var err error
+	if owners != nil {
+		checkpoint.OwnerIDs, err = owners.Sync()
+		if err != nil {
+			return err
+		}
+	}
 	if level, ok := db.(*leveldb.Database); ok {
 		// Hashdb checkpoint roots have been flushed and are immutable. LevelDB's
 		// native SyncKeyValue is a no-op, so sync an existing root without adding
@@ -936,6 +957,8 @@ type replayDiskSample struct {
 	Type                                                         string
 	Number                                                       uint64
 	DiskSize, HistorySize, StateHistorySize, TrienodeHistorySize int64
+	OwnerMappingSize, TotalStorageSize                           int64
+	OwnerCount                                                   uint64
 	Timestamp                                                    time.Time
 	Filesystems                                                  map[string]*disk.UsageStat
 }
@@ -961,7 +984,7 @@ func replayFilesystemUsage(dbPath string) (map[string]*disk.UsageStat, error) {
 	return usage, nil
 }
 
-func recordDiskSize(enc *json.Encoder, path string, head uint64, console *replayConsole) error {
+func recordDiskSize(enc *json.Encoder, path string, head uint64, console *replayConsole, owners *ownerIDLog) error {
 	sample := replayDiskSample{Type: "disk", Number: head}
 	err := filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1003,6 +1026,13 @@ func recordDiskSize(enc *json.Encoder, path string, head uint64, console *replay
 	}
 	sample.Timestamp = time.Now().UTC()
 	sample.HistorySize = sample.StateHistorySize + sample.TrienodeHistorySize
+	if owners != nil {
+		sample.OwnerCount, sample.OwnerMappingSize, err = owners.Stats()
+		if err != nil {
+			return err
+		}
+	}
+	sample.TotalStorageSize = sample.DiskSize + sample.OwnerMappingSize
 	if console != nil {
 		console.printf("disk block=%d total=%.3fGiB history=%.3fGiB (included) %s\n", head, float64(sample.DiskSize)/(1<<30), float64(sample.HistorySize)/(1<<30), console.diskLabel)
 	}

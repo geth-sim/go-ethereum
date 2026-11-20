@@ -424,6 +424,12 @@ def summarize(path, start, end, window=0, interval='legacy'):
                 bucket['disk_gib'], bucket['disk_block'] = size / 2**30, number
                 if number == end:
                     total['disk_gib'], total['disk_block'] = size / 2**30, number
+                if native:
+                    mapping = checked(row.get('OwnerMappingSize', 0), 'OwnerMappingSize')
+                    for target in ([bucket, total] if number == end else [bucket]):
+                        target['owner_mapping_gib'] = mapping / 2**30
+                        target['total_storage_gib'] = (size + mapping) / 2**30
+                        target['owner_count'] = row.get('OwnerCount', 0)
                 if 'HistorySize' in row:
                     for target in ([bucket, total] if number == end else [bucket]):
                         for name in ('HistorySize', 'StateHistorySize', 'TrienodeHistorySize'):
@@ -795,6 +801,7 @@ def comparison_profile(row, vary_auth=False, vary_engine=False, vary_compression
     if row['format'] == 'native':
         profile['Config'].pop('DatabasePath', None)
         replay = profile['Config']['Replay']
+        replay['OwnerIDMode'] = replay.get('OwnerIDMode') or 'prefix'
         for key in ('KeyScheme', 'Codec', 'EpochSize', 'StateDepth', 'StorageDepth', 'ShardPrefix', 'TileBlocks', 'TilePathPrefix', 'RunTargetNodes'):
             replay.pop(key, None)
         if vary_auth:
@@ -844,7 +851,7 @@ def save_outputs(rows, directory):
     import csv
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    fields = ['label', 'reference', 'start', 'end', 'first', 'last', 'blocks', 'total_seconds', 'txs', 'gas'] + list(FIELDS)
+    fields = ['label', 'reference', 'start', 'end', 'first', 'last', 'blocks', 'total_seconds', 'txs', 'gas', 'owner_mapping_gib', 'total_storage_gib', 'owner_count'] + list(FIELDS)
     for name, entries in [('summary', rows), ('windows', [dict(w, label=r['label']) for r in rows for w in r['windows']])]:
         with (directory/f'{name}.csv').open('w', newline='') as output:
             writer = csv.DictWriter(output, fieldnames=fields, extrasaction='ignore')

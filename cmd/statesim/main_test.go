@@ -90,7 +90,7 @@ func TestReplayDatabase(t *testing.T) {
 					t.Fatal(err)
 				}
 				checkpoint := replayCheckpoint{Schema: 1, Head: core.ReplayResult{Number: 1, ReplayRoot: core.ReplayRoot{PhysicalRoot: key}}}
-				if err := saveReplayCheckpoint(filepath.Dir(path), db, checkpoint); err != nil {
+				if err := saveReplayCheckpoint(filepath.Dir(path), db, checkpoint, nil); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.Compact(nil, nil); err != nil {
@@ -135,13 +135,13 @@ func TestReplayEmptyCheckpoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkpoint := replayCheckpoint{Schema: 1, Head: core.ReplayResult{ReplayRoot: core.ReplayRoot{PhysicalRoot: types.EmptyRootHash}}}
-			if err := saveReplayCheckpoint(dir, db, checkpoint); err != nil {
+			if err := saveReplayCheckpoint(dir, db, checkpoint, nil); err != nil {
 				db.Close()
 				t.Fatal("checkpoint of an entirely empty database", err)
 			}
 			codeHash, code := common.Hash{1}, []byte("retained contract code")
 			rawdb.WriteCode(db, codeHash, code)
-			if err := saveReplayCheckpoint(dir, db, checkpoint); err != nil {
+			if err := saveReplayCheckpoint(dir, db, checkpoint, nil); err != nil {
 				db.Close()
 				t.Fatal("empty state with earlier DB writes", err)
 			}
@@ -330,7 +330,7 @@ func TestReplayDiskHistory(t *testing.T) {
 		}
 	}
 	var out bytes.Buffer
-	if err := recordDiskSize(json.NewEncoder(&out), dir, 15, nil); err != nil {
+	if err := recordDiskSize(json.NewEncoder(&out), dir, 15, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var got replayDiskSample

@@ -913,6 +913,14 @@ func (t *Trie) hashRoot() []byte {
 	h := newHasher(t.unhashed >= 100 && (t.replay == nil || !t.replay.Measure))
 	if t.replay != nil && (!t.replay.CanonicalHashing() || t.replay.Measure) {
 		h.replay, h.owner, h.version = t.replay, t.owner, t.replay.Version()
+		if t.replay.OwnerIDMode == "sequential" && t.owner != (common.Hash{}) {
+			if t.replay.OwnerIDs != nil {
+				h.storageID, _ = t.replay.OwnerIDs.Lookup(t.owner)
+			}
+			if h.storageID == 0 {
+				panic(fmt.Errorf("unregistered storage owner %s", t.owner))
+			}
+		}
 	}
 	defer func() {
 		returnHasherToPool(h)
