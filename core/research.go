@@ -91,13 +91,22 @@ func initReplay(db ethdb.Database, cfg *BlockChainConfig) error {
 		if !bytes.Equal(have, want) {
 			return errors.New("replay configuration differs from database; use a fresh database")
 		}
-		return nil
+	} else {
+		cfg.Replay.SetVersion(0)
+		if rawdb.ReadCanonicalHash(db, 0) != (common.Hash{}) {
+			return errors.New("replay requires a fresh database")
+		}
+		if err := db.Put(replayConfigKey, want); err != nil {
+			return err
+		}
 	}
-	cfg.Replay.SetVersion(0)
-	if rawdb.ReadCanonicalHash(db, 0) != (common.Hash{}) {
-		return errors.New("replay requires a fresh database")
+	if stateOnly && cfg.Replay.PathOverflowSimulation() {
+		// RestoreReplay and NewBlockChain both initialize the same wrapper.
+		if _, wrapped := stateDB.store.KeyValueStore.(*replayPathSuffixStore); !wrapped {
+			stateDB.store.KeyValueStore = &replayPathSuffixStore{stateDB.store.KeyValueStore, cfg.Replay}
+		}
 	}
-	return db.Put(replayConfigKey, want)
+	return nil
 }
 
 func replayBlockKey(hash common.Hash) []byte { return append([]byte("research/block/"), hash[:]...) }

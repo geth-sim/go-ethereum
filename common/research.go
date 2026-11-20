@@ -17,36 +17,38 @@ import (
 // Custom encoders must give Codec a unique, versioned ID including all parameters.
 // They are called concurrently, and must be deterministic and concurrency-safe.
 type ReplayConfig struct {
-	runID                atomic.Uint64
-	runPending           uint64
-	KeyScheme            string
-	OwnerIDMode          string         `json:",omitempty"` // empty/prefix or sequential
-	OwnerIDs             ReplayOwnerIDs `json:"-"`
-	Authentication       string         // none, keccak, ristretto255, p256, gls254
-	AuthMode             string         // full or incremental
-	AuthWorkers          int
-	AuthCacheMiB         int
-	AuthCacheMode        string
-	GLSBatch             bool // batch field inversions; execution only, same auth format
-	GLSNodeReuse         bool // reuse checked accumulator/commitment within a decoded node
-	Measure              bool // detailed counters; performance runs leave this disabled
-	StateOnly            bool // chain records stay in bounded memory; state data reaches disk
-	Codec                string
-	EpochSize            uint64
-	ShardPrefix          int
-	TileBlocks           uint64
-	TilePathPrefix       int
-	RunTargetNodes       uint64
-	StateDepth           int
-	StorageDepth         int // -1 leaves every storage node in the version stream
-	SkipIntermediateRoot bool
-	SkipBlockRootChecks  bool                                // skip tx/uncle/receipt commitments, never state/auth calculation
-	EncodeKey            func(TrieNodeContext) (Hash, error) `json:"-"`
-	version              atomic.Uint64
-	runtimeOnce          sync.Once
-	runtimeValue         any
-	runtimeErr           error
-	counters             ReplayCounters
+	runID                  atomic.Uint64
+	runPending             uint64
+	KeyScheme              string
+	OwnerIDMode            string         `json:",omitempty"` // empty/prefix or sequential
+	OwnerIDs               ReplayOwnerIDs `json:"-"`
+	Authentication         string         // none, keccak, ristretto255, p256, gls254
+	AuthMode               string         // full or incremental
+	AuthWorkers            int
+	AuthCacheMiB           int
+	AuthCacheMode          string
+	GLSBatch               bool // batch field inversions; execution only, same auth format
+	GLSNodeReuse           bool // reuse checked accumulator/commitment within a decoded node
+	Measure                bool // detailed counters; performance runs leave this disabled
+	StateOnly              bool // chain records stay in bounded memory; state data reaches disk
+	Codec                  string
+	EpochSize              uint64
+	ShardPrefix            int
+	TileBlocks             uint64
+	TilePathPrefix         int
+	RunTargetNodes         uint64
+	StateDepth             int
+	StorageDepth           int // -1 leaves every storage node in the version stream
+	PathOverflowSimState   int `json:",omitempty"` // virtual inline path capacity, nibbles; 0 disables
+	PathOverflowSimStorage int `json:",omitempty"`
+	SkipIntermediateRoot   bool
+	SkipBlockRootChecks    bool                                // skip tx/uncle/receipt commitments, never state/auth calculation
+	EncodeKey              func(TrieNodeContext) (Hash, error) `json:"-"`
+	version                atomic.Uint64
+	runtimeOnce            sync.Once
+	runtimeValue           any
+	runtimeErr             error
+	counters               ReplayCounters
 }
 
 // TrieNodeContext describes the location BEFORE a short node's own key fragment.
@@ -76,6 +78,12 @@ func (c *ReplayConfig) Version() uint64     { return c.version.Load() }
 func (c *ReplayConfig) SetVersion(v uint64) { c.version.Store(v) }
 
 func (c *ReplayConfig) Validate() error {
+	if c.PathOverflowSimState < 0 || c.PathOverflowSimState > 53 || c.PathOverflowSimStorage < 0 || c.PathOverflowSimStorage > 29 {
+		return fmt.Errorf("path overflow simulation requires state capacity 0..53 and storage capacity 0..29")
+	}
+	if c.PathOverflowSimulation() && (!c.StateOnly || c.KeyScheme != "Outward" || c.EncodeKey != nil) {
+		return fmt.Errorf("path overflow simulation requires state-only Outward with the built-in encoder")
+	}
 	switch c.OwnerIDMode {
 	case "", "prefix":
 	case "sequential":
@@ -588,6 +596,10 @@ func (c *ReplayConfig) AdvanceRun(nodes uint64) {
 // PersistenceID excludes execution-only cache/worker/measurement settings, so
 // the same state checkpoint can benchmark them without rebuilding from genesis.
 func (c *ReplayConfig) PersistenceID() string {
+	pathSuffix := ""
+	if c.PathOverflowSimulation() {
+		pathSuffix = fmt.Sprintf("spill-v1/%d/%d", c.PathOverflowSimState, c.PathOverflowSimStorage)
+	}
 	ownerMode := c.OwnerIDMode
 	if ownerMode == "prefix" {
 		ownerMode = "" // Preserve pre-registry database format identifiers.
@@ -598,6 +610,11 @@ func (c *ReplayConfig) PersistenceID() string {
 		StateDepth, StorageDepth, ShardPrefix, TilePathPrefix int
 		StateOnly, SkipIntermediateRoot                       bool
 		OwnerID                                               string `json:",omitempty"`
-	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot, ownerMode})
+		PathSuffix                                            string `json:",omitempty"`
+	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot, ownerMode, pathSuffix})
 	return string(data)
+}
+
+func (c *ReplayConfig) PathOverflowSimulation() bool {
+	return c.PathOverflowSimState != 0 || c.PathOverflowSimStorage != 0
 }

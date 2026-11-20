@@ -48,6 +48,18 @@ checkpoint and DB; queue clones copy it automatically. Disk samples distinguish
 to configured cache budgets. Paths beyond the fixed codec capacity still fail
 explicitly; sequential owner IDs do not implement path overflow handling.
 
+For state-only `Outward`, `-path-overflow-sim-state N` and
+`-path-overflow-sim-storage N` simulate limited inline path capacity in nibbles
+(defaults `0`: disabled; maxima `53` and `29`). On overflowing nodes, the DB key
+keeps its 32-byte base, zeros the excess inline path, and appends that actual
+path tail packed two nibbles per byte (zero-padded low nibble if odd). The full
+path-length field and all other fields stay unchanged. Non-overflowing keys,
+contract code and snapshots are unchanged. Child references, authentication and
+in-memory caches retain the complete original locators; this is a physical-key
+cost experiment, not support for paths exceeding the real 53/29-nibble limits.
+Raw DB iterators expose physical keys. Use fresh DBs for different settings;
+the capacities and `spill-v1` format are recorded and checked on restart.
+
 Performance builds use upstream engines pinned in `go.mod`. Detailed LevelDB
 measurement requires the instrumentation fork, supplied as a local checkout or
 published `module@branch-or-commit`:
