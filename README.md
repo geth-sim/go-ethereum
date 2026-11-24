@@ -152,6 +152,9 @@ input preparation before performance measurements.
 ## Configuration and restart
 
 Use `build/bin/statesim -h` for all flags. Sizes below are MiB.
+Recommended combinations and their validation scope are in
+[Best parameters](cmd/statesim/BEST_PARAMS.md). This README describes option
+behavior and CLI defaults.
 
 | Option | Default and meaning |
 | --- | --- |
@@ -311,7 +314,19 @@ GLS254 also supports independent, default-off execution options: `-gls-batch`
 batches field inversions (requires `-auth-cache 0`); `-gls-node-reuse` retains a
 checked accumulator and commitment for the lifetime of a decoded branch node.
 Both preserve authentication roots/encoding and are recorded in run metadata.
-Keccak caches child commitments. `trie/authentication.go` integrates native tries
+Keccak caches child commitments. Optional `-myhash-parallel-reads` resolves
+uncached siblings concurrently; `-myhash-cache-write` registers already computed
+commitments under their final node keys in the same cache (requires a positive
+`-auth-cache`). Both are default-off, share the existing authentication cache,
+preserve on-disk encoding and roots, and are recorded in run metadata. Extra
+reads share a worker limit of `-auth-workers`; detailed mode keeps reads serial.
+
+VP/PV use JMT/PrefixTree-inspired key placement in Geth's compressed MPT; they
+are not complete implementations of either paper. In particular, JMT stores
+child versions and authentication hashes in the parent, whereas this myHash
+layout stores child locators and reads child commitments on cache misses.
+
+`trie/authentication.go` integrates native tries
 with `trie/incauth`; its reference trie is for tests. Experimental proofs use
 `AuthenticationProof`/`incauth.Verify`, separately from Ethereum consensus roots.
 

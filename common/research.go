@@ -27,6 +27,8 @@ type ReplayConfig struct {
 	AuthWorkers            int
 	AuthCacheMiB           int
 	AuthCacheMode          string
+	MyHashParallelReads    bool // parallelize uncached child commitments, execution only
+	MyHashCacheWrite       bool // cache computed commitments under their final locators
 	GLSBatch               bool // batch field inversions; execution only, same auth format
 	GLSNodeReuse           bool // reuse checked accumulator/commitment within a decoded node
 	Measure                bool // detailed counters; performance runs leave this disabled
@@ -92,6 +94,12 @@ func (c *ReplayConfig) Validate() error {
 		}
 	default:
 		return fmt.Errorf("unknown owner ID mode %q", c.OwnerIDMode)
+	}
+	if (c.MyHashParallelReads || c.MyHashCacheWrite) && c.Authentication != "keccak" {
+		return fmt.Errorf("myHash execution options require keccak authentication")
+	}
+	if c.MyHashCacheWrite && c.AuthCacheMiB <= 0 {
+		return fmt.Errorf("myHash cache-write requires a positive authentication cache budget")
 	}
 	if (c.GLSBatch || c.GLSNodeReuse) && c.Authentication != "gls254" {
 		return fmt.Errorf("GLS execution options require gls254 authentication")

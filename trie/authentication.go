@@ -76,9 +76,10 @@ var authSchemes sync.Map
 // Each database owns its additional auth cache; it never consumes hashdb's
 // clean-node budget. The uncached suite registry contains immutable constants.
 type authRuntime struct {
-	schemes [2]*incauth.Scheme
-	cache   *incauth.ComputationCache
-	hashes  *fastcache.Cache // real Keccak child commitments, keyed by immutable locator
+	schemes   [2]*incauth.Scheme
+	cache     *incauth.ComputationCache
+	readSlots chan struct{}    // shared cap on additional child-read goroutines
+	hashes    *fastcache.Cache // real Keccak child commitments, keyed by immutable locator
 }
 
 func authenticationScheme(suite, kind byte) (*incauth.Scheme, error) {
@@ -124,6 +125,9 @@ func authenticationRuntime(cfg *common.ReplayConfig) (*authRuntime, error) {
 		r := new(authRuntime)
 		var err error
 		if cfg.Authentication == "keccak" {
+			if cfg.MyHashParallelReads {
+				r.readSlots = make(chan struct{}, cfg.AuthWorkers)
+			}
 			if cfg.AuthCacheMiB > 0 {
 				r.hashes = fastcache.New(cfg.AuthCacheMiB * 1024 * 1024)
 			}
@@ -338,20 +342,53 @@ func (h *authHasher) resolve(n node, path []byte) (node, error) {
 func (t *Trie) authCommitment(n node, path []byte) (incauth.Commitment, error) {
 	return (&authHasher{trie: t}).commitment(n, path)
 }
-func (h *authHasher) commitment(n node, path []byte) (result incauth.Commitment, resultErr error) {
+func (h *authHasher) commitment(n node, path []byte) (incauth.Commitment, error) {
 	if ref, ok := n.(hashNode); ok && h.trie.auth.runtime.hashes != nil {
-		cache := h.trie.auth.runtime.hashes
-		key := append([]byte{h.trie.auth.scheme.Type()}, ref...)
-		if value := cache.Get(nil, key); len(value) == 32 {
-			copy(result[:], value)
+		key := h.cacheKey(ref)
+		var result incauth.Commitment
+		if value := h.trie.auth.runtime.hashes.Get(result[:0], key[:]); len(value) == len(result) {
 			return result, nil
 		}
-		defer func() {
-			if resultErr == nil {
-				cache.Set(key, result[:])
-			}
-		}()
+		return h.cacheMiss(n, path, key)
 	}
+	return h.uncachedCommitment(n, path)
+}
+
+func (h *authHasher) cacheKey(ref hashNode) (key [33]byte) {
+	key[0] = h.trie.auth.scheme.Type()
+	copy(key[1:], ref)
+	return key
+}
+
+func (h *authHasher) cacheMiss(n node, path []byte, key [33]byte) (incauth.Commitment, error) {
+	result, err := h.uncachedCommitment(n, path)
+	if err == nil {
+		h.trie.auth.runtime.hashes.Set(key[:], result[:])
+	}
+	return result, err
+}
+
+// Publish only finished commitments, once the key hasher knows the immutable
+// locator. This shares the read cache and its budget; it performs no node reads
+// or authentication work. Deferred disk metadata must not seed an empty value.
+func (h *hasher) cacheAuthentication(n node, locator common.Hash) {
+	a := nodeAuthentication(n)
+	if a == nil || a.suite != 3 || a.pending || a.deferred {
+		return
+	}
+	runtime, err := authenticationRuntime(h.replay)
+	if err != nil {
+		panic(err)
+	}
+	if runtime.hashes != nil {
+		var key [33]byte
+		key[0] = a.kind
+		copy(key[1:], locator[:])
+		runtime.hashes.Set(key[:], a.c[:])
+	}
+}
+
+func (h *authHasher) uncachedCommitment(n node, path []byte) (incauth.Commitment, error) {
 	if n == nil {
 		return h.trie.auth.scheme.Empty(), nil
 	}
@@ -507,15 +544,9 @@ func (h *authHasher) authenticate(n node, path []byte, audit bool) (node, incaut
 			}
 			h.trie.replay.Counters().AuthBranchUpdates.Add(1)
 		} else {
-			var cs [16]incauth.Child
-			for i := 0; i < 16; i++ {
-				if cp.Children[i] != nil {
-					c, e := h.commitment(cp.Children[i], concat(path, byte(i)))
-					if e != nil {
-						return nil, a.c, e
-					}
-					cs[i] = incauth.Child{Present: true, C: c}
-				}
+			cs, e := h.branchCommitments(cp, path)
+			if e != nil {
+				return nil, a.c, e
 			}
 			a.state, a.c, err = s.Build(cs)
 			h.trie.replay.Counters().AuthBranchBuilds.Add(1)

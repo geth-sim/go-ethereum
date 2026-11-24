@@ -85,6 +85,8 @@ func run() (runErr error) {
 	snapshotCache := flag.Int("snapshot-cache", -1, "flat-state read cache MiB; -1 uses 20% archive/10% non-archive when enabled, 0 disables; a positive size also enables snapshots")
 	auth := flag.String("auth", "none", "none, keccak, ristretto255, p256, gls254")
 	authMode := flag.String("auth-mode", "auto", "auto, full, incremental")
+	myHashReads := flag.Bool("myhash-parallel-reads", false, "parallelize uncached myHash child commitment reads within the auth worker limit")
+	myHashCacheWrite := flag.Bool("myhash-cache-write", false, "cache newly computed myHash commitments; requires a positive -auth-cache")
 	authWorkers := flag.Int("auth-workers", 16, "authentication branch workers (1..16)")
 	authCache := flag.Int("auth-cache", 0, "additional authentication cache MiB, separate from trie cache")
 	authCacheMode := flag.String("auth-cache-mode", "unified", "unified, accumulator, contribution")
@@ -164,6 +166,8 @@ func run() (runErr error) {
 	replay := &common.ReplayConfig{KeyScheme: *scheme, ShardPrefix: *shard, TileBlocks: *tile, TilePathPrefix: *tilePrefix, RunTargetNodes: *runTarget, Authentication: *auth, Codec: "fixed32-v1", EpochSize: *epoch, StateDepth: *a, StorageDepth: *s, SkipIntermediateRoot: *skip, AuthMode: *authMode, AuthWorkers: *authWorkers, AuthCacheMiB: *authCache, AuthCacheMode: *authCacheMode, Measure: *measure, StateOnly: !*chainData}
 	replay.OwnerIDMode = *ownerMode
 	replay.PathOverflowSimState, replay.PathOverflowSimStorage = *pathState, *pathStorage
+	replay.MyHashParallelReads = *myHashReads
+	replay.MyHashCacheWrite = *myHashCacheWrite
 	replay.GLSBatch, replay.GLSNodeReuse = *glsBatch, *glsNodeReuse
 	replay.SkipBlockRootChecks = !*verifyRoots
 	if _, err := trie.AuthenticationConfig(replay); err != nil {

@@ -540,7 +540,7 @@ func TestResearchLegacyCodec(t *testing.T) {
 func TestResearchAuthentication(t *testing.T) {
 	genesis, blocks, contract := replayFixture(t)
 	expectedByBackend := make(map[string]common.Hash)
-	for _, variant := range []string{"ristretto255", "p256", "keccak", "gls254", "gls254-batch", "gls254-reuse", "gls254-both"} {
+	for _, variant := range []string{"ristretto255", "p256", "keccak", "keccak-parallel", "keccak-cache-write", "keccak-optimized", "gls254", "gls254-batch", "gls254-reuse", "gls254-both"} {
 		backend := strings.Split(variant, "-")[0]
 		t.Run(variant, func(t *testing.T) {
 			for _, scheme := range researchKeySchemes {
@@ -558,8 +558,13 @@ func TestResearchAuthentication(t *testing.T) {
 						cfg.Replay.GLSBatch = variant == "gls254-batch" || variant == "gls254-both"
 						cfg.Replay.GLSNodeReuse = variant == "gls254-reuse" || variant == "gls254-both"
 						cfg.Replay.AuthWorkers = 16
+						cfg.Replay.MyHashParallelReads = variant == "keccak-parallel" || variant == "keccak-optimized"
+						cfg.Replay.MyHashCacheWrite = variant == "keccak-cache-write" || variant == "keccak-optimized"
+						if cfg.Replay.MyHashCacheWrite {
+							cfg.NoPrefetch = true
+						}
 						cfg.Replay.AuthCacheMode = "unified"
-						if variant == backend && (mode == "incremental" || backend == "keccak") {
+						if backend == "keccak" || variant == backend && mode == "incremental" {
 							cfg.Replay.AuthCacheMiB = 4
 						}
 						if _, err := trie.AuthenticationConfig(cfg.Replay); err != nil {

@@ -275,6 +275,9 @@ func (h *hasher) researchKey(digest []byte, original node, branch bool) []byte {
 	if err != nil {
 		panic(fmt.Errorf("research key codec: %w", err))
 	}
+	if h.replay.MyHashCacheWrite {
+		h.cacheAuthentication(original, key)
+	}
 	copy(digest, key[:])
 	return digest
 }
