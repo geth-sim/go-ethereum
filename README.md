@@ -48,13 +48,25 @@ checkpoint and DB; queue clones copy it automatically. Disk samples distinguish
 to configured cache budgets. Paths beyond the fixed codec capacity still fail
 explicitly; sequential owner IDs do not implement path overflow handling.
 
+For state-only `Outward` with `-owner-id prefix`, `-owner-key-bytes 32`
+expands the physical storage-node owner field from 12 to 32 bytes (default: 12).
+The actual remaining 20 owner bytes are inserted immediately after its prefix,
+including for bit-aligned cold keys. Account keys, node values and logical
+32-byte references stay unchanged. The same append-only `owner_ids.log` retains
+full owners for reads and restart; its memory and lookup cost are included in
+the run. Ambiguous 96-bit prefixes stop the run before hashing: this measures
+physical-key expansion, not collision-free logical addressing. It requires a
+fresh DB and composes with path spill, producing storage keys of
+`52 + ceil(overflow_nibbles/2)` bytes. All options and the physical format are
+recorded and checked on restart.
+
 For state-only `Outward`, `-path-overflow-sim-state N` and
 `-path-overflow-sim-storage N` simulate limited inline path capacity in nibbles
 (defaults `0`: disabled; maxima `53` and `29`). On overflowing nodes, the DB key
 keeps its 32-byte base, zeros the excess inline path, and appends that actual
 path tail packed two nibbles per byte (zero-padded low nibble if odd). The full
 path-length field and all other fields stay unchanged. Non-overflowing keys,
-contract code and snapshots are unchanged. Child references, authentication and
+contract code and snapshots are unchanged by path spill. Child references, authentication and
 in-memory caches retain the complete original locators; this is a physical-key
 cost experiment, not support for paths exceeding the real 53/29-nibble limits.
 Raw DB iterators expose physical keys. Use fresh DBs for different settings;

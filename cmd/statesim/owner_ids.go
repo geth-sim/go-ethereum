@@ -29,15 +29,20 @@ type ownerIDCheckpoint struct {
 }
 
 type ownerIDLog struct {
-	mu       sync.RWMutex
-	ids      map[common.Hash]uint64
-	file     *os.File
-	writer   *bufio.Writer
-	digest   hash.Hash
-	writeErr error
+	mu         sync.RWMutex
+	ids        map[common.Hash]uint64
+	fullOwners map[[12]byte]common.Hash // full-key mode only; rejects prefix collisions
+	file       *os.File
+	writer     *bufio.Writer
+	digest     hash.Hash
+	writeErr   error
 }
 
 func openOwnerIDs(path string, saved *ownerIDCheckpoint) (_ *ownerIDLog, err error) {
+	return openOwnerLog(path, saved, false)
+}
+
+func openOwnerLog(path string, saved *ownerIDCheckpoint, fullKeys bool) (_ *ownerIDLog, err error) {
 	flags := os.O_RDWR
 	if saved == nil {
 		flags |= os.O_CREATE | os.O_EXCL
@@ -52,12 +57,16 @@ func openOwnerIDs(path string, saved *ownerIDCheckpoint) (_ *ownerIDLog, err err
 		}
 	}()
 	r := &ownerIDLog{file: f, digest: sha256.New()}
+	if fullKeys {
+		r.fullOwners = make(map[[12]byte]common.Hash)
+	} else {
+		r.ids = make(map[common.Hash]uint64)
+	}
 	if saved == nil {
 		if _, err := io.WriteString(f, ownerIDHeader); err != nil {
 			return nil, err
 		}
 		r.digest.Write([]byte(ownerIDHeader))
-		r.ids = make(map[common.Hash]uint64)
 	} else {
 		info, err := f.Stat()
 		if err != nil {
@@ -75,7 +84,11 @@ func openOwnerIDs(path string, saved *ownerIDCheckpoint) (_ *ownerIDLog, err err
 		if string(header) != ownerIDHeader {
 			return nil, errors.New("unsupported owner ID log format")
 		}
-		r.ids = make(map[common.Hash]uint64, saved.Count)
+		if fullKeys {
+			r.fullOwners = make(map[[12]byte]common.Hash, saved.Count)
+		} else {
+			r.ids = make(map[common.Hash]uint64, saved.Count)
+		}
 		var record [ownerIDRecordSize]byte
 		for id := uint64(1); id <= saved.Count; id++ {
 			if _, err := io.ReadFull(input, record[:]); err != nil {
@@ -85,10 +98,14 @@ func openOwnerIDs(path string, saved *ownerIDCheckpoint) (_ *ownerIDLog, err err
 				return nil, fmt.Errorf("corrupt owner ID record %d", id)
 			}
 			owner := common.BytesToHash(record[8:40])
-			if owner == (common.Hash{}) || r.ids[owner] != 0 {
+			known, err := r.known(owner)
+			if err != nil {
+				return nil, err
+			}
+			if known {
 				return nil, fmt.Errorf("duplicate or zero owner at ID %d", id)
 			}
-			r.ids[owner] = id
+			r.remember(owner, id)
 		}
 		if common.BytesToHash(r.digest.Sum(nil)) != saved.Digest {
 			return nil, errors.New("owner ID log does not match checkpoint digest")
@@ -116,19 +133,26 @@ func (r *ownerIDLog) Register(owners []common.Hash) error {
 	// ordering decision. The caller supplies a temporary slice.
 	unknown := owners[:0]
 	for _, owner := range owners {
-		if owner == (common.Hash{}) {
-			return errors.New("zero owner is reserved for the account trie")
+		known, err := r.known(owner)
+		if err != nil {
+			r.writeErr = err
+			return err
 		}
-		if r.ids[owner] == 0 {
+		if !known {
 			unknown = append(unknown, owner)
 		}
 	}
 	sort.Slice(unknown, func(i, j int) bool { return bytes.Compare(unknown[i][:], unknown[j][:]) < 0 })
 	for _, owner := range unknown {
-		if r.ids[owner] != 0 {
+		known, err := r.known(owner)
+		if err != nil {
+			r.writeErr = err
+			return err
+		}
+		if known {
 			continue
 		}
-		id := uint64(len(r.ids)) + 1
+		id := r.count() + 1
 		var record [ownerIDRecordSize]byte
 		binary.BigEndian.PutUint64(record[:8], id)
 		copy(record[8:40], owner[:])
@@ -138,9 +162,43 @@ func (r *ownerIDLog) Register(owners []common.Hash) error {
 			return err
 		}
 		r.digest.Write(record[:])
-		r.ids[owner] = id
+		r.remember(owner, id)
 	}
 	return nil
+}
+
+// These helpers are called while holding the registry lock (or during open).
+func (r *ownerIDLog) known(owner common.Hash) (bool, error) {
+	if owner == (common.Hash{}) {
+		return false, errors.New("zero owner is reserved for the account trie")
+	}
+	if r.fullOwners != nil {
+		previous, ok := r.fullOwners[[12]byte(owner[:12])]
+		if ok && previous != owner {
+			return false, fmt.Errorf("96-bit owner prefix collision: %s and %s; full DB keys retain 32-byte logical references", previous, owner)
+		}
+		return ok, nil
+	}
+	return r.ids[owner] != 0, nil
+}
+
+func (r *ownerIDLog) remember(owner common.Hash, id uint64) {
+	if r.fullOwners != nil {
+		r.fullOwners[[12]byte(owner[:12])] = owner
+	} else {
+		r.ids[owner] = id
+	}
+}
+
+func (r *ownerIDLog) count() uint64 {
+	return uint64(len(r.ids) + len(r.fullOwners))
+}
+
+func (r *ownerIDLog) ResolvePrefix(prefix [12]byte) (common.Hash, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	owner, ok := r.fullOwners[prefix]
+	return owner, ok
 }
 
 func (r *ownerIDLog) Lookup(owner common.Hash) (uint64, bool) {
@@ -164,7 +222,7 @@ func (r *ownerIDLog) Sync() (*ownerIDCheckpoint, error) {
 	if r.writeErr != nil {
 		return nil, r.writeErr
 	}
-	return &ownerIDCheckpoint{Count: uint64(len(r.ids)), Digest: common.BytesToHash(r.digest.Sum(nil))}, nil
+	return &ownerIDCheckpoint{Count: r.count(), Digest: common.BytesToHash(r.digest.Sum(nil))}, nil
 }
 
 func (r *ownerIDLog) Close() error { return r.file.Close() }
@@ -183,5 +241,5 @@ func (r *ownerIDLog) Stats() (uint64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	return uint64(len(r.ids)), info.Size(), nil
+	return r.count(), info.Size(), nil
 }

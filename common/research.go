@@ -20,10 +20,12 @@ type ReplayConfig struct {
 	runID                  atomic.Uint64
 	runPending             uint64
 	KeyScheme              string
-	OwnerIDMode            string         `json:",omitempty"` // empty/prefix or sequential
-	OwnerIDs               ReplayOwnerIDs `json:"-"`
-	Authentication         string         // none, keccak, ristretto255, p256, gls254
-	AuthMode               string         // full or incremental
+	OwnerIDMode            string          `json:",omitempty"` // empty/prefix or sequential
+	OwnerIDs               ReplayOwnerIDs  `json:"-"`
+	OwnerKeyBytes          int             `json:",omitempty"` // 0/12: legacy prefix; 32: full owner in physical DB keys
+	OwnerKeys              ReplayOwnerKeys `json:"-"`
+	Authentication         string          // none, keccak, ristretto255, p256, gls254
+	AuthMode               string          // full or incremental
 	AuthWorkers            int
 	AuthCacheMiB           int
 	AuthCacheMode          string
@@ -73,6 +75,13 @@ type ReplayOwnerIDs interface {
 	Lookup(Hash) (uint64, bool)
 }
 
+// ReplayOwnerKeys retains full owners for the physical-key adapter. Register
+// rejects ambiguous 96-bit prefixes because logical references remain 32 bytes.
+type ReplayOwnerKeys interface {
+	Register([]Hash) error
+	ResolvePrefix([12]byte) (Hash, bool)
+}
+
 // CanonicalHashing leaves Ethereum commitments and proofs unchanged.
 func (c *ReplayConfig) CanonicalHashing() bool { return c.KeyScheme == "H" || c.KeyScheme == "PBSS" }
 
@@ -80,6 +89,12 @@ func (c *ReplayConfig) Version() uint64     { return c.version.Load() }
 func (c *ReplayConfig) SetVersion(v uint64) { c.version.Store(v) }
 
 func (c *ReplayConfig) Validate() error {
+	if c.OwnerKeyBytes != 0 && c.OwnerKeyBytes != 12 && c.OwnerKeyBytes != 32 {
+		return fmt.Errorf("owner key bytes must be 12 or 32")
+	}
+	if c.OwnerKeyBytes == 32 && (!c.StateOnly || c.KeyScheme != "Outward" || c.EncodeKey != nil || (c.OwnerIDMode != "" && c.OwnerIDMode != "prefix")) {
+		return fmt.Errorf("full owner DB keys require state-only Outward with prefix owner IDs and the built-in encoder")
+	}
 	if c.PathOverflowSimState < 0 || c.PathOverflowSimState > 53 || c.PathOverflowSimStorage < 0 || c.PathOverflowSimStorage > 29 {
 		return fmt.Errorf("path overflow simulation requires state capacity 0..53 and storage capacity 0..29")
 	}
@@ -612,6 +627,10 @@ func (c *ReplayConfig) PersistenceID() string {
 	if ownerMode == "prefix" {
 		ownerMode = "" // Preserve pre-registry database format identifiers.
 	}
+	ownerKey := ""
+	if c.OwnerKeyBytes == 32 {
+		ownerKey = "full-owner-v1"
+	}
 	data, _ := json.Marshal(struct {
 		Scheme, Codec, Authentication                         string
 		Epoch, Tile, RunTarget                                uint64
@@ -619,7 +638,8 @@ func (c *ReplayConfig) PersistenceID() string {
 		StateOnly, SkipIntermediateRoot                       bool
 		OwnerID                                               string `json:",omitempty"`
 		PathSuffix                                            string `json:",omitempty"`
-	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot, ownerMode, pathSuffix})
+		OwnerKey                                              string `json:",omitempty"`
+	}{c.KeyScheme, c.Codec, c.Authentication, c.EpochSize, c.TileBlocks, c.RunTargetNodes, c.StateDepth, c.StorageDepth, c.ShardPrefix, c.TilePathPrefix, c.StateOnly, c.SkipIntermediateRoot, ownerMode, pathSuffix, ownerKey})
 	return string(data)
 }
 

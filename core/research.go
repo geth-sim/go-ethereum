@@ -100,7 +100,7 @@ func initReplay(db ethdb.Database, cfg *BlockChainConfig) error {
 			return err
 		}
 	}
-	if stateOnly && cfg.Replay.PathOverflowSimulation() {
+	if stateOnly && (cfg.Replay.PathOverflowSimulation() || cfg.Replay.OwnerKeyBytes == 32) {
 		// RestoreReplay and NewBlockChain both initialize the same wrapper.
 		if _, wrapped := stateDB.store.KeyValueStore.(*replayPathSuffixStore); !wrapped {
 			stateDB.store.KeyValueStore = &replayPathSuffixStore{stateDB.store.KeyValueStore, cfg.Replay}

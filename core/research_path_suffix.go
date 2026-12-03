@@ -9,7 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 )
 
-// replayPathSuffixStore changes only physical Outward keys. Trie references,
+// replayPathSuffixStore changes only physical Outward keys (path suffix/full owner). Trie references,
 // authentication and hashdb caches retain the complete 32-byte locator. Like
 // replayStore, iterators/compaction expose physical keys for DB inspection;
 // native snapshot/code prefixes are disjoint from both Outward namespaces.
@@ -83,7 +83,7 @@ func (s *replayPathSuffixStore) physicalKey(key []byte) []byte {
 // Batch.Replay feeds hashdb's cache cleaner, which must see logical locators,
 // not variable-length disk keys. The full path length makes decoding lossless,
 // including odd nibble counts and suffixes containing only zeros.
-func (s *replayPathSuffixStore) logicalKey(key []byte) ([]byte, error) {
+func (s *replayPathSuffixStore) pathLogicalKey(key []byte) ([]byte, error) {
 	if len(key) <= common.HashLength {
 		return key, nil
 	}
@@ -105,16 +105,32 @@ func (s *replayPathSuffixStore) logicalKey(key []byte) ([]byte, error) {
 }
 
 func (s *replayPathSuffixStore) Get(k []byte) ([]byte, error) {
-	return s.KeyValueStore.Get(s.physicalKey(k))
+	key, err := s.encodeKey(k)
+	if err != nil {
+		return nil, err
+	}
+	return s.KeyValueStore.Get(key)
 }
 func (s *replayPathSuffixStore) Has(k []byte) (bool, error) {
-	return s.KeyValueStore.Has(s.physicalKey(k))
+	key, err := s.encodeKey(k)
+	if err != nil {
+		return false, err
+	}
+	return s.KeyValueStore.Has(key)
 }
 func (s *replayPathSuffixStore) Put(k, v []byte) error {
-	return s.KeyValueStore.Put(s.physicalKey(k), v)
+	key, err := s.encodeKey(k)
+	if err != nil {
+		return err
+	}
+	return s.KeyValueStore.Put(key, v)
 }
 func (s *replayPathSuffixStore) Delete(k []byte) error {
-	return s.KeyValueStore.Delete(s.physicalKey(k))
+	key, err := s.encodeKey(k)
+	if err != nil {
+		return err
+	}
+	return s.KeyValueStore.Delete(key)
 }
 func (s *replayPathSuffixStore) DeleteRange(_, _ []byte) error {
 	return errors.New("range deletion is unsupported in path overflow simulation")
@@ -129,8 +145,20 @@ type replayPathSuffixBatch struct {
 	store *replayPathSuffixStore
 }
 
-func (b *replayPathSuffixBatch) Put(k, v []byte) error { return b.Batch.Put(b.store.physicalKey(k), v) }
-func (b *replayPathSuffixBatch) Delete(k []byte) error { return b.Batch.Delete(b.store.physicalKey(k)) }
+func (b *replayPathSuffixBatch) Put(k, v []byte) error {
+	key, err := b.store.encodeKey(k)
+	if err != nil {
+		return err
+	}
+	return b.Batch.Put(key, v)
+}
+func (b *replayPathSuffixBatch) Delete(k []byte) error {
+	key, err := b.store.encodeKey(k)
+	if err != nil {
+		return err
+	}
+	return b.Batch.Delete(key)
+}
 func (b *replayPathSuffixBatch) DeleteRange(_, _ []byte) error {
 	return errors.New("range deletion is unsupported in path overflow simulation")
 }

@@ -802,6 +802,7 @@ def comparison_profile(row, vary_auth=False, vary_engine=False, vary_compression
         profile['Config'].pop('DatabasePath', None)
         replay = profile['Config']['Replay']
         replay['OwnerIDMode'] = replay.get('OwnerIDMode') or 'prefix'
+        replay['OwnerKeyBytes'] = replay.get('OwnerKeyBytes') or 12
         for key in ('KeyScheme', 'Codec', 'EpochSize', 'StateDepth', 'StorageDepth', 'ShardPrefix', 'TileBlocks', 'TilePathPrefix', 'RunTargetNodes'):
             replay.pop(key, None)
         if vary_auth:

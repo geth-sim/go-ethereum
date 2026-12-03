@@ -69,6 +69,7 @@ func run() (runErr error) {
 	archive := flag.Bool("archive", true, "retain all hashdb states; false uses native dirty-cache GC (PBSS defaults to false)")
 	scheme := flag.String("scheme", "H", "H, PBSS (native pathdb), VP, PV, Outward and legacy candidate names (see README)")
 	ownerMode := flag.String("owner-id", "prefix", "storage owner locator: prefix (legacy 96-bit) or sequential (state-only VP/PV/Outward)")
+	ownerKeyBytes := flag.Int("owner-key-bytes", 12, "storage owner bytes in physical DB keys: 12 or 32 (32 requires state-only Outward and prefix IDs)")
 	pathState := flag.Int("path-overflow-sim-state", 0, "state-only Outward: retain this many account path nibbles in DB keys and move the remainder to a suffix; 0 disables")
 	pathStorage := flag.Int("path-overflow-sim-storage", 0, "state-only Outward: retain this many storage path nibbles in DB keys and move the remainder to a suffix; 0 disables")
 	shard := flag.Int("shard-prefix", 1, "ShardVP owner prefix nibbles: 1,2,4")
@@ -165,6 +166,7 @@ func run() (runErr error) {
 	}
 	replay := &common.ReplayConfig{KeyScheme: *scheme, ShardPrefix: *shard, TileBlocks: *tile, TilePathPrefix: *tilePrefix, RunTargetNodes: *runTarget, Authentication: *auth, Codec: "fixed32-v1", EpochSize: *epoch, StateDepth: *a, StorageDepth: *s, SkipIntermediateRoot: *skip, AuthMode: *authMode, AuthWorkers: *authWorkers, AuthCacheMiB: *authCache, AuthCacheMode: *authCacheMode, Measure: *measure, StateOnly: !*chainData}
 	replay.OwnerIDMode = *ownerMode
+	replay.OwnerKeyBytes = *ownerKeyBytes
 	replay.PathOverflowSimState, replay.PathOverflowSimStorage = *pathState, *pathStorage
 	replay.MyHashParallelReads = *myHashReads
 	replay.MyHashCacheWrite = *myHashCacheWrite
@@ -301,16 +303,20 @@ func run() (runErr error) {
 	}
 	var osCacheDroppedAt time.Time
 	var owners *ownerIDLog
-	if replay.OwnerIDMode == "sequential" {
+	if replay.OwnerIDMode == "sequential" || replay.OwnerKeyBytes == 32 {
 		if *resume && checkpoint.OwnerIDs == nil {
-			return errors.New("sequential owner IDs require a matching registry checkpoint")
+			return errors.New("owner registry requires a matching checkpoint")
 		}
-		owners, err = openOwnerIDs(filepath.Join(*dir, ownerIDFilename), checkpoint.OwnerIDs)
+		owners, err = openOwnerLog(filepath.Join(*dir, ownerIDFilename), checkpoint.OwnerIDs, replay.OwnerKeyBytes == 32)
 		if err != nil {
 			return err
 		}
 		defer owners.Close()
-		replay.OwnerIDs = owners
+		if replay.OwnerKeyBytes == 32 {
+			replay.OwnerKeys = owners
+		} else {
+			replay.OwnerIDs = owners
+		}
 	}
 	var osCachePreparationTime time.Duration
 	if *dropOSCache {

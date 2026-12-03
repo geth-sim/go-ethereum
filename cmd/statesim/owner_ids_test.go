@@ -172,14 +172,22 @@ func TestSequentialOwnerReplay(t *testing.T) {
 	})
 	source.Close()
 	for _, engine := range []string{"pebble", "leveldb"} {
-		for _, scheme := range []string{"VP", "PV", "Outward"} {
+		for _, variant := range []string{"VP", "PV", "Outward", "Outward-full", "Outward-full-spill"} {
+			scheme, full := strings.Split(variant, "-")[0], strings.Contains(variant, "-full")
 			for _, auth := range []string{"none", "keccak", "gls254"} {
-				t.Run(engine+"/"+scheme+"/"+auth, func(t *testing.T) {
+				t.Run(engine+"/"+variant+"/"+auth, func(t *testing.T) {
 					dir := t.TempDir()
 					makeConfig := func(r *ownerIDLog) *core.BlockChainConfig {
 						cfg := core.DefaultConfig()
 						cfg.StateScheme, cfg.ArchiveMode, cfg.SnapshotLimit, cfg.TrieCleanLimit = rawdb.HashScheme, true, 0, 4
 						cfg.Replay = &common.ReplayConfig{KeyScheme: scheme, Codec: "fixed32-v1", StateOnly: true, SkipIntermediateRoot: true, EpochSize: 128, StateDepth: 3, StorageDepth: 2, OwnerIDMode: "sequential", OwnerIDs: r, Authentication: auth, AuthMode: "incremental", AuthWorkers: 16, AuthCacheMode: "unified"}
+						if full {
+							cfg.Replay.OwnerIDMode, cfg.Replay.OwnerKeyBytes = "prefix", 32
+							cfg.Replay.OwnerIDs, cfg.Replay.OwnerKeys = nil, r
+						}
+						if strings.HasSuffix(variant, "-spill") {
+							cfg.Replay.PathOverflowSimState, cfg.Replay.PathOverflowSimStorage = 1, 1
+						}
 						if auth == "keccak" {
 							cfg.Replay.AuthMode = "full"
 						}
@@ -204,7 +212,7 @@ func TestSequentialOwnerReplay(t *testing.T) {
 						if pass == 1 {
 							saved = checkpoint.OwnerIDs
 						}
-						r, err := openOwnerIDs(filepath.Join(dir, ownerIDFilename), saved)
+						r, err := openOwnerLog(filepath.Join(dir, ownerIDFilename), saved, full)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -264,7 +272,14 @@ func TestSequentialOwnerReplay(t *testing.T) {
 							t.Fatal("restart changed physical root or owner assignments")
 						}
 						it := kv.NewIterator(nil, nil)
+						expanded := 0
 						for it.Next() {
+							if full && (it.Key()[0]>>6 == 0 || it.Key()[0]>>6 == 2) {
+								if len(it.Key()) >= 52 {
+									expanded++
+								}
+								continue
+							}
 							if len(it.Key()) != 32 && !(len(it.Key()) == 33 && bytes.HasPrefix(it.Key(), []byte("c"))) {
 								t.Fatalf("non-state metadata leaked into DB: %x", it.Key())
 							}
@@ -273,6 +288,9 @@ func TestSequentialOwnerReplay(t *testing.T) {
 							t.Fatal(err)
 						}
 						it.Release()
+						if full && expanded == 0 {
+							t.Fatal("full owner keys were not persisted")
+						}
 						chain.Stop()
 						db.Close()
 						r.Close()

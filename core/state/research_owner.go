@@ -10,11 +10,15 @@ import (
 // sorts new owners, so Go map iteration and worker scheduling cannot change IDs.
 func (s *StateDB) registerReplayOwners() error {
 	cfg := s.db.TrieDB().ReplayConfig()
-	if cfg == nil || cfg.OwnerIDMode != "sequential" {
+	if cfg == nil || (cfg.OwnerIDMode != "sequential" && cfg.OwnerKeyBytes != 32) {
 		return nil
 	}
-	if cfg.OwnerIDs == nil {
-		return errors.New("sequential owner registry is not open")
+	var registry interface{ Register([]common.Hash) error } = cfg.OwnerIDs
+	if cfg.OwnerKeyBytes == 32 {
+		registry = cfg.OwnerKeys
+	}
+	if registry == nil {
+		return errors.New("owner registry is not open")
 	}
 	var owners []common.Hash
 	for addr, op := range s.mutations {
@@ -24,5 +28,5 @@ func (s *StateDB) registerReplayOwners() error {
 			}
 		}
 	}
-	return cfg.OwnerIDs.Register(owners)
+	return registry.Register(owners)
 }
